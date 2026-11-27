@@ -21,8 +21,15 @@ de chaque commande.
 ### Onglet opencode
 
 - Liste toutes les sessions OpenCode du PC, regroupées par projet, avec agent,
-  modèle, date de modification et coût ; les sessions en cours sont marquées `⏺`.
+  modèle, date de modification et coût ; la colonne **Instance** indique leur
+  état d'exécution.
+- Colonne **Instance** : `⏺` agent en cours, `▣` TUI opencode ouverte, `⏺▣` les
+  deux, `—` aucune. Les instances sans identifiant de session sont comptées
+  dans la ligne de statut.
 - `Space` : reprend la session sélectionnée dans son répertoire de travail.
+- `o` : ouvre/focus l’instance TUI existante (onglet Konsole exact si possible,
+  sinon fenêtre terminal, sinon commande copiée dans le presse-papiers). Si
+  aucune instance n’est ouverte, reprend la session ici.
 - `s` : statistiques de la session (coût, tokens, derniers prompts, dernière réponse).
 - `d` : affiche les documents de la session (`AGENTS.md`, `CLAUDE.md` existants,
   `opencode.json` / `opencode.jsonc` global et projet).

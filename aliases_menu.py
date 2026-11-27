@@ -968,6 +968,230 @@ def list_active_sessions() -> set[str]:
     }
 
 
+_OPENCODE_NON_TUI_COMMANDS = {
+    "api", "serve", "session", "mcp", "debug", "run", "models", "stats",
+    "service", "acp", "plugin", "auth", "upgrade", "uninstall", "pair",
+    "reload", "account", "console",
+}
+
+
+def _read_proc_argv(pid: int) -> list[str]:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return []
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+
+
+def _read_proc_link(pid: int, name: str) -> str:
+    try:
+        return os.readlink(f"/proc/{pid}/{name}")
+    except OSError:
+        return ""
+
+
+def _proc_parent_pid(pid: int) -> int:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return 0
+    end = stat.rfind(")")
+    if end < 0:
+        return 0
+    fields = stat[end + 2:].split()
+    try:
+        return int(fields[1])
+    except (IndexError, ValueError):
+        return 0
+
+
+def _pid_ancestors(pid: int) -> list[int]:
+    ancestors: list[int] = []
+    seen: set[int] = set()
+    while pid and pid not in seen:
+        ancestors.append(pid)
+        seen.add(pid)
+        pid = _proc_parent_pid(pid)
+    return ancestors
+
+
+def list_local_opencode_instances() -> dict:
+    """Repère les TUI opencode locales.
+
+    Retourne {"by_session": {sid: [info…]}, "unidentified": n}. Les processus
+    `opencode` sans `--session` (ou sans identifiant lisible) sont comptés
+    globalement : impossible de les rattacher à une session précise.
+    """
+    by_session: dict[str, list[dict]] = {}
+    unidentified = 0
+    try:
+        proc_entries = list(Path("/proc").iterdir())
+    except OSError:
+        return {"by_session": {}, "unidentified": 0}
+    for entry in proc_entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        argv = _read_proc_argv(pid)
+        if not argv:
+            continue
+        if Path(argv[0]).name != "opencode":
+            continue
+        if any("opencode-pty" in arg for arg in argv):
+            continue
+
+        session_id: str | None = None
+        index = 1
+        while index < len(argv):
+            arg = argv[index]
+            if arg in ("--session", "-s") and index + 1 < len(argv):
+                candidate = argv[index + 1]
+                if candidate.startswith("ses_"):
+                    session_id = candidate
+                break
+            if arg.startswith("--session="):
+                candidate = arg.split("=", 1)[1]
+                if candidate.startswith("ses_"):
+                    session_id = candidate
+                break
+            if arg.startswith("-s="):
+                candidate = arg.split("=", 1)[1]
+                if candidate.startswith("ses_"):
+                    session_id = candidate
+                break
+            index += 1
+
+        first_positional = next(
+            (arg for arg in argv[1:] if not arg.startswith("-")), None
+        )
+        if first_positional in _OPENCODE_NON_TUI_COMMANDS:
+            continue
+
+        info = {
+            "pid": pid,
+            "session_id": session_id,
+            "cwd": _read_proc_link(pid, "cwd"),
+            "tty": _read_proc_link(pid, "fd/0"),
+        }
+        if session_id:
+            by_session.setdefault(session_id, []).append(info)
+        else:
+            unidentified += 1
+    return {"by_session": by_session, "unidentified": unidentified}
+
+
+def _run_ok(command: list[str], timeout: float = 5) -> tuple[bool, str]:
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, timeout=timeout
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False, ""
+    return result.returncode == 0, result.stdout
+
+
+def _copy_to_clipboard(text: str) -> bool:
+    for command in (
+        ["xclip", "-selection", "clipboard"],
+        ["wl-copy"],
+    ):
+        if not shutil.which(command[0]):
+            continue
+        try:
+            result = subprocess.run(command, input=text.encode(), timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0:
+            return True
+    return False
+
+
+def _focus_terminal_window(pid: int) -> bool:
+    wmctrl = shutil.which("wmctrl")
+    if not wmctrl:
+        return False
+    ancestors = {str(value) for value in _pid_ancestors(pid)}
+    ok, windows = _run_ok([wmctrl, "-l", "-p"])
+    if not ok:
+        return False
+    for line in windows.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) >= 3 and parts[2] in ancestors:
+            focused, _ = _run_ok([wmctrl, "-i", "-a", parts[0]])
+            if focused:
+                return True
+    return False
+
+
+def _focus_konsole_instance(pid: int) -> bool:
+    qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
+    wmctrl = shutil.which("wmctrl")
+    if not qdbus or not wmctrl:
+        return False
+    ok, services = _run_ok([qdbus])
+    if not ok:
+        return False
+    ancestors = set(_pid_ancestors(pid))
+    for service in services.splitlines():
+        service = service.strip()
+        if not service.startswith("org.kde.konsole-"):
+            continue
+        try:
+            konsole_pid = int(service.rsplit("-", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        ok, tree = _run_ok([qdbus, service])
+        if not ok:
+            continue
+        for session_id in re.findall(r"/Sessions/(\d+)", tree):
+            ok_pid, process_pid = _run_ok([
+                qdbus, service, f"/Sessions/{session_id}",
+                "org.kde.konsole.Session.processId",
+            ])
+            ok_fg, foreground_pid = _run_ok([
+                qdbus, service, f"/Sessions/{session_id}",
+                "org.kde.konsole.Session.foregroundProcessId",
+            ])
+            try:
+                session_match = ok_pid and int(process_pid) in ancestors
+                foreground_match = ok_fg and int(foreground_pid) in ancestors
+            except ValueError:
+                continue
+            if not (session_match or foreground_match):
+                continue
+
+            _run_ok([
+                qdbus, service, "/Windows/1",
+                "org.kde.konsole.Window.setCurrentSession", session_id,
+            ])
+            ok, windows = _run_ok([wmctrl, "-l", "-p"])
+            if not ok:
+                return False
+            for line in windows.splitlines():
+                parts = line.split(None, 4)
+                if len(parts) >= 3 and parts[2] == str(konsole_pid):
+                    focused, _ = _run_ok([wmctrl, "-i", "-a", parts[0]])
+                    return focused
+    return False
+
+
+def _focus_opencode_instance(info: dict) -> tuple[bool, str]:
+    pid = int(info.get("pid") or 0)
+    if pid and _focus_konsole_instance(pid):
+        return True, "onglet Konsole activé"
+    if pid and _focus_terminal_window(pid):
+        return True, "fenêtre terminal activée"
+
+    directory = info.get("cwd") or "."
+    session_id = info.get("session_id")
+    command = f"cd '{directory}' && opencode"
+    if session_id:
+        command += f" --session {session_id}"
+    if _copy_to_clipboard(command):
+        return True, f"commande copiée : {command}"
+    return False, f"commande : {command}"
+
+
 def session_messages(session_id: str, **params) -> list[dict]:
     """Messages d'une session, filtrés via les paramètres de l'API."""
     query = urlencode(params)
@@ -3657,6 +3881,7 @@ class AliasMenu(App):
     BINDINGS = [
         Binding("q",          "quit",       "Quitter",      show=True),
         Binding("space",      "run_entry",  "▶ Lancer",     show=True),
+        Binding("o",          "focus_instance", "Instance", show=False),
         Binding("h",          "show_help",  "? Man/Help",   show=True),
         Binding("r",          "reload",     "Recharger",    show=True),
         Binding("t",          "toggle_view",   "Arbre",   show=True),
@@ -3710,6 +3935,8 @@ class AliasMenu(App):
         self._tools_detail = False
         self._sessions_loaded = False
         self._sessions_active: set[str] = set()
+        self._sessions_tui: set[str] = set()
+        self._local_instances: dict = {"by_session": {}, "unidentified": 0}
         self._sessions_error: str | None = None
         self.migration_entries: list[dict] = []
         self._migration_rows: list[dict | None] = []
@@ -3736,8 +3963,8 @@ class AliasMenu(App):
     def _init_sessions_placeholder(self) -> None:
         t = self.query_one("#sessions-table", DataTable)
         t.clear(columns=True)
-        t.add_columns("  ▶  ", "Titre", "Agent · Modèle", "Modifié", "Coût")
-        t.add_row("", "[dim]Active cet onglet pour charger les sessions opencode…[/dim]", "", "", "")
+        t.add_columns("  ▶  ", "Titre", "Instance", "Agent · Modèle", "Modifié", "Coût")
+        t.add_row("", "[dim]Active cet onglet pour charger les sessions opencode…[/dim]", "", "", "", "")
 
     def _init_migration_placeholder(self) -> None:
         t = self.query_one("#migration-table", DataTable)
@@ -3984,9 +4211,13 @@ class AliasMenu(App):
                 )
             self.sessions_entries = []
             self._sessions_active = set()
+            self._sessions_tui = set()
+            self._local_instances = {"by_session": {}, "unidentified": 0}
         else:
             self.sessions_entries = sessions
             self._sessions_active = list_active_sessions()
+            self._local_instances = list_local_opencode_instances()
+            self._sessions_tui = set(self._local_instances.get("by_session") or {})
         self._render_sessions_table()
         if selected_id:
             table = self.query_one("#sessions-table", DataTable)
@@ -4000,16 +4231,16 @@ class AliasMenu(App):
     def _render_sessions_table(self) -> None:
         t = self.query_one("#sessions-table", DataTable)
         t.clear(columns=True)
-        t.add_columns("  ▶  ", "Titre", "Agent · Modèle", "Modifié", "Coût")
+        t.add_columns("  ▶  ", "Titre", "Instance", "Agent · Modèle", "Modifié", "Coût")
         self._session_rows = []
 
         if self._sessions_error:
-            t.add_row("", f"[dim]{escape(self._sessions_error)}[/dim]", "", "", "")
+            t.add_row("", f"[dim]{escape(self._sessions_error)}[/dim]", "", "", "", "")
             self._session_rows.append(None)
             return
 
         if not self.sessions_entries:
-            t.add_row("", "[dim]Aucune session opencode trouvée.[/dim]", "", "", "")
+            t.add_row("", "[dim]Aucune session opencode trouvée.[/dim]", "", "", "", "")
             self._session_rows.append(None)
             return
 
@@ -4032,6 +4263,7 @@ class AliasMenu(App):
                 "",
                 f"[bold bright_cyan]  ◆  {escape(label)}[/bold bright_cyan]"
                 f"[dim]  ({len(group)} session(s))[/dim]",
+                "",
                 "[dim cyan]" + "─" * 20 + "[/dim cyan]",
                 "", "",
                 key=f"ssh{len(self._session_rows)}",
@@ -4040,14 +4272,22 @@ class AliasMenu(App):
 
             for session in group:
                 session_id = session.get("id") or ""
-                active = session_id in self._sessions_active
+                agent_active = session_id in self._sessions_active
+                tui_open = session_id in self._sessions_tui
+                if agent_active and tui_open:
+                    instance_cell = "[bold green]⏺[/bold green][bold cyan]▣[/bold cyan]"
+                elif agent_active:
+                    instance_cell = "[bold green]⏺[/bold green]"
+                elif tui_open:
+                    instance_cell = "[bold cyan]▣[/bold cyan]"
+                else:
+                    instance_cell = "[dim]—[/dim]"
                 title = escape(_truncate(session.get("title") or "(sans titre)", 68))
-                if active:
-                    title = "[bold green]⏺[/bold green] " + title
                 updated = _humanize_since((session.get("time") or {}).get("updated"))
                 t.add_row(
                     "[bold green] [SPC] [/bold green]",
                     title,
+                    instance_cell,
                     f"[dim]{escape(_session_model_label(session))}[/dim]",
                     f"[dim]{updated}[/dim]",
                     f"[dim]{_fmt_cost(session.get('cost'))}[/dim]",
@@ -4062,14 +4302,17 @@ class AliasMenu(App):
         sessions = self.sessions_entries
         n = len(sessions)
         n_active = sum(1 for s in sessions if s.get("id") in self._sessions_active)
+        n_tui = sum(1 for s in sessions if s.get("id") in self._sessions_tui)
+        n_unidentified = (self._local_instances or {}).get("unidentified", 0)
         projects = {
             (s.get("location") or {}).get("directory")
             for s in sessions
             if (s.get("location") or {}).get("directory")
         }
         self._status(
-            f"{n} session(s) · {n_active} active(s) · {len(projects)} projet(s)  ·  "
-            f"[Espace] reprendre  ·  [s] stats  ·  [d] docs  ·  "
+            f"{n} session(s) · {n_active} agent · {n_tui} TUI · "
+            f"{n_unidentified} non id. · {len(projects)} projet(s)  ·  "
+            f"[Espace] reprendre  ·  [o] instance  ·  [s] stats  ·  [d] docs  ·  "
             f"[a] AGENTS.md  ·  [c] opencode.json  ·  [t] arbre  ·  [x] supprimer"
         )
 
@@ -4396,6 +4639,37 @@ class AliasMenu(App):
                 input("\n\033[2m[ Appuyez sur Entrée pour revenir au menu ]\033[0m")
 
     # ── action : sessions opencode ──────────────────────────────────────────
+
+    def action_focus_instance(self) -> None:
+        if self._active_tab() != "tab-opencode":
+            return
+        entry = self._current()
+        if not entry:
+            self._status("Sélectionne une session opencode")
+            return
+        instances = list_local_opencode_instances()
+        self._local_instances = instances
+        self._sessions_tui = set(instances.get("by_session") or {})
+        selected_id = entry.get("id")
+        self._render_sessions_table()
+        table = self.query_one("#sessions-table", DataTable)
+        for index, row in enumerate(self._session_rows):
+            if row and row.get("id") == selected_id:
+                table.move_cursor(row=index)
+                break
+        items = (instances.get("by_session") or {}).get(entry.get("id"), [])
+        if not items:
+            self._status("Aucune instance TUI ouverte — reprise de la session ici")
+            self._resume_session(entry)
+            return
+        last_message = ""
+        for info in items:
+            focused, message = _focus_opencode_instance(info)
+            last_message = message
+            if focused:
+                self._status(f"Instance PID {info.get('pid')} — {message}")
+                return
+        self._status(last_message or "Impossible d'ouvrir l'instance")
 
     def _resume_session(self, session: dict) -> None:
         session_id = session.get("id")
