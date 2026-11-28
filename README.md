@@ -28,10 +28,13 @@ de chaque commande.
 - Colonne **Instance** : `⏺` agent en cours, `▣` TUI opencode ouverte, `⏺▣` les
   deux, `—` aucune. Les instances sans identifiant de session sont comptées
   dans la ligne de statut.
-- `Space` : reprend la session sélectionnée dans son répertoire de travail.
+- `Space` : ouvre la session sélectionnée dans **un nouvel onglet de terminal**
+  (Konsole en priorité, avec repli sur d’autres émulateurs), dans son répertoire
+  de travail. La TUI aliases_menu reste ouverte. Si aucun terminal n’est trouvé,
+  la commande `cd … && opencode --session …` est copiée dans le presse-papiers.
 - `o` : ouvre/focus l’instance TUI existante (onglet Konsole exact si possible,
   sinon fenêtre terminal, sinon commande copiée dans le presse-papiers). Si
-  aucune instance n’est ouverte, reprend la session ici.
+  aucune instance n’est ouverte, ouvre la session dans un nouvel onglet.
 - `v` : bascule la vue **date** (liste plate par période) / **arbre des
   dossiers** (hiérarchie récursive).
 - Colonne **Git** : branche, nombre de fichiers modifiés/non suivis, avance/retard,

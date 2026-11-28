@@ -1401,6 +1401,77 @@ def _focus_opencode_instance(info: dict) -> tuple[bool, str]:
     return False, f"commande : {command}"
 
 
+def _terminal_tab_command(directory: Path, session_id: str) -> tuple[str, list[str]] | None:
+    """Commande pour ouvrir opencode dans un nouvel onglet / fenêtre de terminal.
+
+    Konsole est privilégié (onglet dans la fenêtre existante), puis les autres
+    émulateurs connus. Le `cwd` est aussi passé à Popen pour les terminaux qui
+    n'ont pas d'option de répertoire de travail.
+    """
+    opencode_args = [OPENCODE_BIN, "--session", session_id]
+    candidates: list[tuple[str, list[str]]] = []
+    konsole = shutil.which("konsole")
+    if konsole:
+        candidates.append(("Konsole", [
+            konsole, "--new-tab", "--workdir", str(directory), "-e", *opencode_args,
+        ]))
+    gnome = shutil.which("gnome-terminal")
+    if gnome:
+        candidates.append(("GNOME Terminal", [
+            gnome, "--tab", "--working-directory", str(directory), "--",
+            *opencode_args,
+        ]))
+    xfce = shutil.which("xfce4-terminal")
+    if xfce:
+        candidates.append(("Xfce Terminal", [
+            xfce, "--tab", "--working-directory", str(directory), "-x",
+            *opencode_args,
+        ]))
+    kitty = shutil.which("kitty")
+    if kitty:
+        candidates.append(("Kitty", [
+            kitty, "--directory", str(directory), *opencode_args,
+        ]))
+    alacritty = shutil.which("alacritty")
+    if alacritty:
+        candidates.append(("Alacritty", [
+            alacritty, "--working-directory", str(directory), "-e",
+            *opencode_args,
+        ]))
+    xterm = shutil.which("xterm")
+    if xterm:
+        candidates.append(("xterm", [xterm, "-e", *opencode_args]))
+    return candidates[0] if candidates else None
+
+
+def launch_opencode_tab(session_id: str, directory: Path) -> tuple[bool, str]:
+    """Ouvre `opencode --session <id>` dans un terminal, sans suspendre la TUI."""
+    candidate = _terminal_tab_command(directory, session_id)
+    if candidate:
+        label, command = candidate
+        try:
+            subprocess.Popen(
+                command,
+                cwd=str(directory),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return False, f"échec de l'ouverture de {label} : {exc}"
+        kind = (
+            "onglet"
+            if label in ("Konsole", "GNOME Terminal", "Xfce Terminal")
+            else "terminal"
+        )
+        return True, f"nouvel {kind} {label}"
+
+    command = f"cd '{directory}' && opencode --session {session_id}"
+    if _copy_to_clipboard(command):
+        return False, f"aucun terminal détecté — commande copiée : {command}"
+    return False, f"aucun terminal détecté — commande : {command}"
+
+
 def _git_run(directory: Path, args: list[str], timeout: float = 5):
     env = os.environ.copy()
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
@@ -5493,7 +5564,7 @@ class AliasMenu(App):
             )
         if active == "tab-opencode":
             return (
-                "[Espace] reprendre  ·  [o] instance  ·  [v] vue date/arbre  ·  "
+                "[Espace] onglet  ·  [o] instance  ·  [v] vue date/arbre  ·  "
                 "[e] codium  ·  [i] git  ·  [s] stats  ·  [d] docs\n"
                 "[a] AGENTS  ·  [c] config  ·  [t] arbre  ·  [x] supprimer  ·  "
                 "[z] archiver  ·  [Z] archives  ·  [h] aide  ·  [y] chemin  ·  [n] session  ·  "
@@ -5683,7 +5754,7 @@ class AliasMenu(App):
                 break
         items = (instances.get("by_session") or {}).get(entry.get("id"), [])
         if not items:
-            self._status("Aucune instance TUI ouverte — reprise de la session ici")
+            self._status("Aucune instance TUI ouverte — ouverture dans un nouvel onglet")
             self._resume_session(entry)
             return
         last_message = ""
@@ -5819,26 +5890,12 @@ class AliasMenu(App):
                 table.move_cursor(row=index)
                 break
 
-        konsole = shutil.which("konsole")
-        launch = ""
-        if konsole:
-            try:
-                subprocess.Popen(
-                    [
-                        konsole, "--new-tab", "--workdir", str(directory),
-                        "-e", OPENCODE_BIN, "--session", session_id,
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                launch = "ouverte dans un nouvel onglet Konsole"
-            except OSError as exc:
-                launch = f"créée (échec ouverture Konsole : {exc})"
-        else:
-            launch = f"créée — lance `opencode --session {session_id}`"
-
-        message = f"Session {launch} : {title}"
+        opened, launch = launch_opencode_tab(session_id, directory)
+        message = (
+            f"Session créée — {launch} : {title}"
+            if opened
+            else f"Session créée, mais non ouverte — {launch}"
+        )
         if agents_message:
             message += f"  ·  {agents_message}"
         self._status(message)
@@ -5862,21 +5919,11 @@ class AliasMenu(App):
             self._status(f"Répertoire introuvable : {directory or '?'}")
             return
         title = session.get("title") or session_id
-        self._status(f"Reprise de la session : {title}")
-        with self.suspend():
-            try:
-                result = subprocess.run(
-                    [OPENCODE_BIN, "--session", session_id], cwd=directory
-                )
-                returncode = result.returncode
-            except FileNotFoundError:
-                print("\n\033[31mopencode introuvable — vérifie son installation.\033[0m")
-                input("\n\033[2m[ Appuyez sur Entrée pour revenir au menu ]\033[0m")
-                returncode = 127
-        if returncode == 0:
-            self._status(f"Session fermée : {title}")
+        ok, detail = launch_opencode_tab(session_id, Path(directory))
+        if ok:
+            self._status(f"Session ouverte — {detail} : {title}")
         else:
-            self._status(f"opencode terminé avec le code {returncode}")
+            self._status(f"Session non ouverte — {detail} : {title}")
 
     def _docs_context_dir(self) -> Path | None:
         """Dossier de référence pour AGENTS/CLAUDE/config : sélection courante ou cwd."""

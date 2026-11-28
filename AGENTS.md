@@ -82,7 +82,7 @@ opencode api GET '/api/session/active'
 - `o` focuses an existing TUI: exact Konsole tab via D-Bus (`qdbus6` +
   `wmctrl`) when available, otherwise the terminal window, otherwise copies the
   `cd … && opencode --session …` command to the clipboard. If no TUI is running,
-  it resumes the session in the current terminal.
+  it opens the session in a new terminal tab.
 - `v` switches the session table between the default **date** view (flat list
   grouped by Aujourd'hui / Hier / 7 jours / 30 jours / Plus ancien) and a
   recursive **folder tree** view. The default is read from
@@ -99,8 +99,11 @@ opencode api GET '/api/session/active'
   `…/parent/project`), disambiguated when two projects share a suffix. Hovering
   the table shows the full directory in a tooltip; `y` copies the full path to
   the clipboard.
-- `Espace` resumes a session with `opencode --session <id>` and
-  `cwd=location.directory`. `r` reloads the list.
+- `Espace` opens the selected session in a **new terminal tab** (Konsole via
+  `--new-tab --workdir`, with other emulators as fallback) using
+  `opencode --session <id>`; the aliases-menu TUI stays visible. If no terminal
+  emulator is found, the equivalent `cd … && opencode --session …` command is
+  copied to the clipboard. `r` reloads the list.
 - `s` opens `format_session_details()` (metadata, cost, tokens, last 5 user
   prompts and last assistant text, fetched with `?type=user&limit=5&order=desc`
   and the same for assistant messages).
@@ -227,8 +230,8 @@ complete per-tab command list.
 
 | Key | Action |
 |-----|--------|
-| `Space` | Run selected alias/function/tool; on the opencode tab, resume the selected session |
-| `o` | On the opencode tab, focus the running TUI instance (Konsole tab/window, clipboard fallback, or resume if none) |
+| `Space` | Run selected alias/function/tool; on the opencode tab, open the selected session in a new terminal tab (menu stays visible) |
+| `o` | On the opencode tab, focus the running TUI instance (Konsole tab/window, clipboard fallback, or open in a new tab if none) |
 | `v` | On the opencode tab, toggle the session view between date and folder tree |
 | `i` | Show the Git report for the selected session/project folder |
 | `e` | Open the selected folder in the configured editor (`codium` by default) |
