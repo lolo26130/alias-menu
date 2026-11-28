@@ -1401,7 +1401,21 @@ def _focus_opencode_instance(info: dict) -> tuple[bool, str]:
     return False, f"commande : {command}"
 
 
-def _terminal_tab_command(directory: Path, session_id: str) -> tuple[str, list[str]] | None:
+def _konsole_single_instance() -> bool:
+    """Vrai si Konsole est en mode « instance unique » (service org.kde.konsole).
+
+    Sans ce mode, `konsole --new-tab` ne peut pas ajouter d'onglet à une fenêtre
+    existante : il démarre un nouveau processus, qui peut rester invisible.
+    """
+    qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
+    if not qdbus:
+        return False
+    ok, _ = _run_ok([qdbus, "org.kde.konsole"])
+    return ok
+
+
+def _terminal_tab_command(directory: Path, session_id: str,
+                          new_tab: bool = True) -> tuple[str, list[str]] | None:
     """Commande pour ouvrir opencode dans un nouvel onglet / fenêtre de terminal.
 
     Konsole est privilégié (onglet dans la fenêtre existante), puis les autres
@@ -1412,9 +1426,11 @@ def _terminal_tab_command(directory: Path, session_id: str) -> tuple[str, list[s
     candidates: list[tuple[str, list[str]]] = []
     konsole = shutil.which("konsole")
     if konsole:
-        candidates.append(("Konsole", [
-            konsole, "--new-tab", "--workdir", str(directory), "-e", *opencode_args,
-        ]))
+        command = [konsole]
+        if new_tab:
+            command.append("--new-tab")
+        command += ["--workdir", str(directory), "-e", *opencode_args]
+        candidates.append(("Konsole", command))
     gnome = shutil.which("gnome-terminal")
     if gnome:
         candidates.append(("GNOME Terminal", [
@@ -1446,7 +1462,8 @@ def _terminal_tab_command(directory: Path, session_id: str) -> tuple[str, list[s
 
 def launch_opencode_tab(session_id: str, directory: Path) -> tuple[bool, str]:
     """Ouvre `opencode --session <id>` dans un terminal, sans suspendre la TUI."""
-    candidate = _terminal_tab_command(directory, session_id)
+    new_tab = _konsole_single_instance()
+    candidate = _terminal_tab_command(directory, session_id, new_tab=new_tab)
     if candidate:
         label, command = candidate
         try:
@@ -1459,12 +1476,11 @@ def launch_opencode_tab(session_id: str, directory: Path) -> tuple[bool, str]:
             )
         except OSError as exc:
             return False, f"échec de l'ouverture de {label} : {exc}"
-        kind = (
-            "onglet"
-            if label in ("Konsole", "GNOME Terminal", "Xfce Terminal")
-            else "terminal"
-        )
-        return True, f"nouvel {kind} {label}"
+        if label == "Konsole" and not new_tab:
+            return True, "nouvelle fenêtre Konsole"
+        if label in ("Konsole", "GNOME Terminal", "Xfce Terminal"):
+            return True, f"nouvel onglet {label}"
+        return True, f"nouveau terminal {label}"
 
     command = f"cd '{directory}' && opencode --session {session_id}"
     if _copy_to_clipboard(command):
@@ -5754,7 +5770,7 @@ class AliasMenu(App):
                 break
         items = (instances.get("by_session") or {}).get(entry.get("id"), [])
         if not items:
-            self._status("Aucune instance TUI ouverte — ouverture dans un nouvel onglet")
+            self._status("Aucune instance TUI ouverte — ouverture dans un terminal")
             self._resume_session(entry)
             return
         last_message = ""

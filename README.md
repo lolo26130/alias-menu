@@ -28,13 +28,18 @@ de chaque commande.
 - Colonne **Instance** : `⏺` agent en cours, `▣` TUI opencode ouverte, `⏺▣` les
   deux, `—` aucune. Les instances sans identifiant de session sont comptées
   dans la ligne de statut.
-- `Space` : ouvre la session sélectionnée dans **un nouvel onglet de terminal**
-  (Konsole en priorité, avec repli sur d’autres émulateurs), dans son répertoire
-  de travail. La TUI aliases_menu reste ouverte. Si aucun terminal n’est trouvé,
-  la commande `cd … && opencode --session …` est copiée dans le presse-papiers.
+- `Space` : ouvre la session sélectionnée dans son répertoire de travail.
+  - Si Konsole est en mode **instance unique** (`org.kde.konsole`), un nouvel
+    onglet est ajouté à la fenêtre Konsole.
+  - Sinon, une **nouvelle fenêtre Konsole** est ouverte. Pour privilégier les
+    onglets, active « Lancer toutes les fenêtres de Konsole dans un seul
+    processus » dans les préférences de Konsole, puis redémarre Konsole.
+  - La TUI aliases_menu reste ouverte. Si aucun terminal n’est trouvé, la
+    commande `cd … && opencode --session …` est copiée dans le presse-papiers.
 - `o` : ouvre/focus l’instance TUI existante (onglet Konsole exact si possible,
   sinon fenêtre terminal, sinon commande copiée dans le presse-papiers). Si
-  aucune instance n’est ouverte, ouvre la session dans un nouvel onglet.
+  aucune instance n’est ouverte, ouvre la session dans un nouvel onglet ou une
+  nouvelle fenêtre selon le mode de Konsole.
 - `v` : bascule la vue **date** (liste plate par période) / **arbre des
   dossiers** (hiérarchie récursive).
 - Colonne **Git** : branche, nombre de fichiers modifiés/non suivis, avance/retard,
