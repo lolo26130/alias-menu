@@ -91,8 +91,12 @@ sessions_view = "date"     # "date" ou "tree"
 - `n` : nouvelle session OpenCode dans un dossier choisi (saisie + sous-dossiers
   suggérés), avec choix d’un profil, aperçu et taille. L’aperçu distingue les
   blocs communs à tous les profils et les blocs spécifiques au profil ; il est
-  scrollable (molette ou PageDown). Le profil est attaché à la session, puis
-  `opencode --session <id>` s’ouvre dans un nouvel onglet Konsole.
+  scrollable (molette ou PageDown). Le profil peut être écrit/fusionné dans le
+  `AGENTS.md` du dossier (case cochée par défaut, sauvegarde de l’original),
+  puis `opencode --session <id>` s’ouvre dans un nouvel onglet Konsole.
+- `P` : gestionnaire de profils (tailles, blocs communs/spécifiques, détail et
+  avertissements ; `e` édite `contexts.toml`, `d` ouvre le dossier des blocs,
+  `r` recharge).
 - `E` : ouvre `contexts.toml` dans Codium pour éditer les profils.
 - Phase suivante : possibilité d’écrire un `AGENTS.md` dans le dossier cible,
   avec sauvegarde/fusion.

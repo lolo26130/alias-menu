@@ -37,7 +37,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import (
-    Button, DataTable, Footer, Header, Input, Label, OptionList, Static,
+    Button, Checkbox, DataTable, Footer, Header, Input, Label, OptionList, Static,
     TabbedContent, TabPane,
 )
 
@@ -227,6 +227,56 @@ def load_context_profiles() -> tuple[list[ContextProfile], list[str]]:
 
 def compose_profile(profile: ContextProfile) -> str:
     return profile.content.strip() + "\n"
+
+
+def _unique_backup(path: Path) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    candidate = path.with_name(f"{path.name}.bak-{stamp}")
+    counter = 1
+    while candidate.exists():
+        candidate = path.with_name(f"{path.name}.bak-{stamp}-{counter}")
+        counter += 1
+    return candidate
+
+
+def apply_profile_to_agents(directory: Path, profile: ContextProfile) -> tuple[bool, str]:
+    """Écrit ou fusionne un profil dans AGENTS.md, avec sauvegarde."""
+    target = directory / "AGENTS.md"
+    if target.is_symlink():
+        return False, f"{_tilde(target)} est un lien symbolique ; écriture refusée"
+    if target.exists() and not target.is_file():
+        return False, f"{_tilde(target)} existe mais n'est pas un fichier"
+    content = compose_profile(profile).strip()
+    start = f"<!-- aliases_menu:profile {profile.id}:start -->"
+    end = f"<!-- aliases_menu:profile {profile.id}:end -->"
+    section = (
+        f"{start}\n"
+        f"## Profil aliases_menu — {profile.title}\n\n"
+        f"{content}\n\n"
+        f"{end}\n"
+    )
+    try:
+        if target.exists():
+            existing = target.read_text(errors="replace")
+            pattern = re.compile(
+                re.escape(start) + r".*?" + re.escape(end),
+                re.S,
+            )
+            if pattern.search(existing):
+                updated = pattern.sub(lambda _match: section.rstrip(), existing)
+            else:
+                updated = existing.rstrip() + "\n\n" + section
+            if updated == existing:
+                return True, "AGENTS.md déjà à jour (aucune modification)"
+            backup = _unique_backup(target)
+            backup.write_text(existing)
+            target.write_text(updated)
+            return True, f"AGENTS.md fusionné (sauvegarde : {_tilde(backup)})"
+        target.write_text(section)
+        return True, "AGENTS.md créé"
+    except OSError as exc:
+        return False, f"écriture de AGENTS.md impossible : {exc}"
+
 
 
 
@@ -4145,6 +4195,7 @@ class NewSessionOverlay(ModalScreen):
     #dir-list, #profile-list { height: 7; border: tall $accent; }
     #profile-preview { height: 16; border: tall $accent; padding: 0 1; }
     #profile-preview-text { height: auto; }
+    #write-agents { padding-top: 1; }
     #new-session-error { color: $error; height: auto; }
     #new-session-buttons { height: 3; align: right middle; }
     #new-session-buttons Button { margin-left: 2; }
@@ -4195,6 +4246,11 @@ class NewSessionOverlay(ModalScreen):
             yield OptionList(*self._profile_labels(), id="profile-list")
             with VerticalScroll(id="profile-preview"):
                 yield Static("", id="profile-preview-text", markup=False)
+            yield Checkbox(
+                "Écrire / fusionner tout le profil dans AGENTS.md",
+                value=bool(self._profiles),
+                id="write-agents",
+            )
             yield Static("\n".join(self._errors), id="new-session-error", markup=False)
             with Horizontal(id="new-session-buttons"):
                 yield Button("Créer", variant="primary", id="create-session")
@@ -4247,6 +4303,8 @@ class NewSessionOverlay(ModalScreen):
     def _update_preview(self) -> None:
         preview = self.query_one("#profile-preview", VerticalScroll)
         text = self.query_one("#profile-preview-text", Static)
+        write_agents = self.query_one("#write-agents", Checkbox)
+        write_agents.disabled = not self._profiles or self._profile_index <= 0
         if not self._profiles or self._profile_index <= 0:
             text.update(
                 "Aucun contexte supplémentaire.\n"
@@ -4312,10 +4370,185 @@ class NewSessionOverlay(ModalScreen):
             self._profiles[self._profile_index - 1]
             if 0 < self._profile_index <= len(self._profiles) else None
         )
-        self.dismiss((path, profile, title))
+        write_agents = (
+            bool(self.query_one("#write-agents", Checkbox).value)
+            and profile is not None
+        )
+        self.dismiss((path, profile, title, write_agents))
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+class ProfileOverlay(ModalScreen):
+    """Liste et inspection des profils de contexte."""
+
+    BINDINGS = [
+        Binding("e",      "edit_contexts", "Éditer TOML", show=True),
+        Binding("d",      "open_contexts_dir", "Dossier", show=True),
+        Binding("r",      "reload", "Recharger", show=True),
+        Binding("c",      "copy_id", "Copier ID", show=False),
+        Binding("escape", "close", "Fermer", show=True),
+        Binding("q",      "close", "Fermer", show=False),
+    ]
+
+    CSS = """
+    ProfileOverlay { align: center middle; }
+    #profiles-panel {
+        width: 92%;
+        height: 88%;
+        border: thick $accent;
+        background: $panel;
+        padding: 1 2;
+    }
+    #profiles-title { text-style: bold; color: $accent; padding-bottom: 1; }
+    #profiles-panel .new-session-label { text-style: bold; color: $accent; padding-top: 1; }
+    #profiles-list { height: 9; border: tall $accent; }
+    #profiles-preview { height: 20; border: tall $accent; padding: 0 1; }
+    #profiles-preview-text { height: auto; }
+    #profiles-status { color: $text-muted; padding-top: 1; }
+    """
+
+    def __init__(self, profiles: list[ContextProfile],
+                 errors: list[str] | None = None) -> None:
+        super().__init__()
+        self._profiles = profiles
+        self._errors = errors or []
+        self._index = 0
+        self._common_ids: set[str] = (
+            set.intersection(*(set(block.id for block in profile.blocks)
+                               for profile in profiles))
+            if profiles else set()
+        )
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="profiles-panel"):
+            yield Static("[bold bright_cyan]◆ Profils de contexte[/bold bright_cyan]",
+                         id="profiles-title")
+            yield Static("Profils", classes="new-session-label")
+            yield OptionList(*self._labels(), id="profiles-list")
+            with VerticalScroll(id="profiles-preview"):
+                yield Static("", id="profiles-preview-text", markup=False)
+            yield Static("", id="profiles-status")
+            yield Static(
+                "[dim]e éditer contexts.toml  ·  d dossier  ·  r recharger  ·  "
+                "c copier l’ID  ·  Échap fermer[/dim]"
+            )
+
+    def _labels(self) -> list[str]:
+        return [escape(profile.summary) for profile in self._profiles]
+
+    def on_mount(self) -> None:
+        if self._profiles:
+            self.query_one("#profiles-list", OptionList).highlighted = 0
+        self._update_preview()
+
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        if event.option_list.id != "profiles-list":
+            return
+        self._index = event.option_index
+        self._update_preview()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_list.id == "profiles-list":
+            self._index = event.option_index
+            self._update_preview()
+
+    def _update_preview(self) -> None:
+        preview = self.query_one("#profiles-preview", VerticalScroll)
+        text = self.query_one("#profiles-preview-text", Static)
+        if not self._profiles:
+            text.update(
+                "\n".join(self._errors)
+                or f"Aucun profil dans {_tilde(CONTEXTS_CONFIG)}."
+            )
+            preview.scroll_home(animate=False, immediate=True)
+            return
+        index = max(0, min(self._index, len(self._profiles) - 1))
+        profile = self._profiles[index]
+        common = [block for block in profile.blocks if block.id in self._common_ids]
+        specific = [block for block in profile.blocks if block.id not in self._common_ids]
+        lines = [
+            f"Profil : {profile.title}",
+            profile.description,
+            f"{profile.lines} ligne(s) · {len(profile.blocks)} bloc(s)",
+            "",
+            f"Blocs communs ({len(common)}) : "
+            + (", ".join(block.id for block in common) or "—"),
+            f"Blocs spécifiques ({len(specific)}) : "
+            + (", ".join(block.id for block in specific) or "—"),
+            "",
+            "Détail des blocs",
+        ]
+        for block in profile.blocks:
+            kind = "commun" if block.id in self._common_ids else "spécifique"
+            lines.append(
+                f"  {block.id}  —  {len(block.body.splitlines())} ligne(s), {kind}"
+            )
+        warnings = list(self._errors)
+        if profile.lines > 120:
+            warnings.append(
+                f"profil long ({profile.lines} lignes) : privilégier moins de 120 lignes"
+            )
+        if warnings:
+            lines += ["", "Avertissements"] + [f"  ! {warning}" for warning in warnings]
+        text.update("\n".join(lines).rstrip())
+        preview.scroll_home(animate=False, immediate=True)
+
+    def _set_status(self, message: str) -> None:
+        self.query_one("#profiles-status", Static).update(message)
+
+    def action_edit_contexts(self) -> None:
+        ok, message = self.app._spawn_editor(CONTEXTS_CONFIG)
+        self._set_status(message)
+
+    def action_open_contexts_dir(self) -> None:
+        ok, message = self.app._spawn_editor(CONTEXTS_DIR)
+        self._set_status(message)
+
+    def action_copy_id(self) -> None:
+        if not self._profiles:
+            return
+        index = max(0, min(self._index, len(self._profiles) - 1))
+        profile = self._profiles[index]
+        if _copy_to_clipboard(profile.id):
+            self._set_status(f"ID copié : {profile.id}")
+        else:
+            self._set_status(f"ID : {profile.id}")
+
+    def action_reload(self) -> None:
+        selected_id = None
+        if self._profiles:
+            selected_id = self._profiles[
+                max(0, min(self._index, len(self._profiles) - 1))
+            ].id
+        profiles, errors = load_context_profiles()
+        self._profiles = profiles
+        self._errors = errors
+        self._common_ids = (
+            set.intersection(*(set(block.id for block in profile.blocks)
+                               for profile in profiles))
+            if profiles else set()
+        )
+        list_ = self.query_one("#profiles-list", OptionList)
+        list_.clear_options()
+        list_.add_options(self._labels())
+        self._index = 0
+        if selected_id:
+            for pos, profile in enumerate(profiles):
+                if profile.id == selected_id:
+                    self._index = pos
+                    break
+        if profiles:
+            list_.highlighted = self._index
+        self._update_preview()
+        self._set_status(
+            f"{len(profiles)} profil(s) chargé(s)"
+            + (f" · {len(errors)} erreur(s)" if errors else "")
+        )
+
+    def action_close(self) -> None:
+        self.dismiss()
 
 
 class SchemaOverlay(ModalScreen):
@@ -4439,6 +4672,7 @@ class AliasMenu(App):
         Binding("y",          "copy_path", "Copier le chemin", show=False),
         Binding("n",          "new_session", "Nouvelle session", show=False),
         Binding("E",          "edit_contexts", "Profils de contexte", show=False),
+        Binding("P",          "show_profiles", "Profils", show=False),
         Binding("h",          "show_help",  "? Man/Help",   show=True),
         Binding("r",          "reload",     "Recharger",    show=True),
         Binding("t",          "toggle_view",   "Arbre",   show=True),
@@ -5221,39 +5455,39 @@ class AliasMenu(App):
             return (
                 "[Espace] lancer  ·  [h] man/aide  ·  [a] AGENTS  ·  [c] config  ·  "
                 "[e] codium  ·  [i] git  ·  [r] recharger\n"
-                "[y] chemin  ·  [n] session  ·  [Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
+                "[y] chemin  ·  [n] session  ·  [P] profils  ·  [E] contexts  ·  [Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
             )
         if active == "tab-func":
             return (
                 "[Espace] lancer  ·  [h] corps/aide  ·  [a] AGENTS  ·  [c] config  ·  "
                 "[e] codium  ·  [i] git  ·  [r] recharger\n"
-                "[y] chemin  ·  [n] session  ·  [Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
+                "[y] chemin  ·  [n] session  ·  [P] profils  ·  [E] contexts  ·  [Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
             )
         if active == "tab-tools":
             return (
                 "[Espace] dossier  ·  [h] man/aide  ·  [t] arbre  ·  [s] colonnes  ·  "
                 "[d] README  ·  [m]/[M] modules  ·  [g]/[G] deps\n"
                 "[a] AGENTS  ·  [c] config  ·  [e] codium  ·  [i] git  ·  "
-                "[y] chemin  ·  [n] session  ·  [r] recharger  ·  [Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
+                "[y] chemin  ·  [n] session  ·  [P] profils  ·  [E] contexts  ·  [r] recharger  ·  [Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
             )
         if active == "tab-dups":
             return (
                 "[Espace] dolphin  ·  [t] arbres comparés  ·  [a] AGENTS  ·  "
                 "[c] config  ·  [e] codium  ·  [i] git  ·  [r] recharger\n"
-                "[y] chemin  ·  [n] session  ·  [Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
+                "[y] chemin  ·  [n] session  ·  [P] profils  ·  [E] contexts  ·  [Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
             )
         if active == "tab-opencode":
             return (
                 "[Espace] reprendre  ·  [o] instance  ·  [v] vue date/arbre  ·  "
                 "[e] codium  ·  [i] git  ·  [s] stats  ·  [d] docs\n"
                 "[a] AGENTS  ·  [c] config  ·  [t] arbre  ·  [x] supprimer  ·  "
-                "[h] aide  ·  [y] chemin  ·  [n] session  ·  [E] profils  ·  [r] recharger  ·  [Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
+                "[h] aide  ·  [y] chemin  ·  [n] session  ·  [P] profils  ·  [E] contexts  ·  [r] recharger  ·  [Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
             )
         if active == "tab-migration":
             return (
                 "[C] convertir Claude→OpenCode  ·  [A] audit  ·  [s] dernier rapport  ·  "
                 "[d] docs  ·  [t] arbre  ·  [e] codium  ·  [i] git  ·  [Espace]/[h] aide\n"
-                "[a] AGENTS  ·  [c] config  ·  [y] chemin  ·  [n] session  ·  [r] rescan  ·  "
+                "[a] AGENTS  ·  [c] config  ·  [y] chemin  ·  [n] session  ·  [P] profils  ·  [E] contexts  ·  [r] rescan  ·  "
                 "[Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
             )
         return "[Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
@@ -5519,6 +5753,10 @@ class AliasMenu(App):
         ok, message = self._spawn_editor(CONTEXTS_CONFIG)
         self._status(message)
 
+    def action_show_profiles(self) -> None:
+        profiles, errors = load_context_profiles()
+        self.push_screen(ProfileOverlay(profiles, errors))
+
     def action_new_session(self) -> None:
         base = self._docs_context_dir() or Path.cwd()
         if not base.is_dir():
@@ -5533,7 +5771,17 @@ class AliasMenu(App):
     def _create_session_from_overlay(self, result) -> None:
         if not result:
             return
-        directory, profile, title = result
+        directory, profile, title, write_agents = result
+
+        agents_message = ""
+        if profile and write_agents:
+            ok, agents_message = apply_profile_to_agents(directory, profile)
+            if not ok:
+                self._status(f"Session non créée — {agents_message}")
+                return
+        elif profile:
+            agents_message = "profil non appliqué (AGENTS.md non modifié)"
+
         created = _opencode_api(
             "POST", "/api/session",
             data={"title": title, "location": {"directory": str(directory)}},
@@ -5546,17 +5794,6 @@ class AliasMenu(App):
         if not session_id:
             self._status("Session créée mais identifiant absent de la réponse")
             return
-
-        attach_error = ""
-        if profile:
-            attached = _opencode_api(
-                "PUT",
-                f"/api/experimental/session/{session_id}/instructions/entries/"
-                "aliases-menu-profile",
-                data={"value": compose_profile(profile)},
-            )
-            if attached is None:
-                attach_error = "profil non attaché (API instructions indisponible)"
 
         self._sessions_loaded = False
         self._load_sessions()
@@ -5586,8 +5823,8 @@ class AliasMenu(App):
             launch = f"créée — lance `opencode --session {session_id}`"
 
         message = f"Session {launch} : {title}"
-        if attach_error:
-            message += f"  ·  {attach_error}"
+        if agents_message:
+            message += f"  ·  {agents_message}"
         self._status(message)
 
     def action_copy_path(self) -> None:

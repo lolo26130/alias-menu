@@ -188,7 +188,7 @@ sessions_view = "date"     # "date" ou "tree"
 `editor` accepte des arguments façon shell ; `{path}` est remplacé par le
 dossier sélectionné, sinon le chemin est ajouté à la fin.
 
-### Profils de contexte (touches `n` / `E`)
+### Profils de contexte (touches `n` / `P` / `E`)
 
 - Catalogue : `~/.config/aliases_menu/contexts.toml` + blocs Markdown dans
   `~/.config/aliases_menu/contexts/<id>.md`.
@@ -200,12 +200,16 @@ dossier sélectionné, sinon le chemin est ajouté à la fin.
   profil ; il affiche le profil, la liste des blocs, puis sépare les **blocs
   communs à tous les profils** des **blocs spécifiques au profil**, chaque bloc
   étant précédé de son identifiant.
-- Le profil est attaché à la session via
-  `PUT /api/experimental/session/<id>/instructions/entries/aliases-menu-profile`
-  (API expérimentale), puis `opencode --session <id>` est lancé dans un nouvel
-  onglet Konsole.
-- Aucun `AGENTS.md` n'est encore écrit dans le dossier cible : c'est prévu pour
-  une phase ultérieure, avec sauvegarde/fusion.
+- Une case **« Écrire / fusionner le profil dans AGENTS.md »** est cochée par
+  défaut. Le profil est écrit dans le `AGENTS.md` du dossier cible, entre des
+  marqueurs `aliases_menu:profile`, avec sauvegarde de l'original
+  (`AGENTS.md.bak-<date>`) et remplacement idempotent de la section existante.
+  Aucune API expérimentale n'est utilisée.
+- Si la case est décochée, la session est créée sans appliquer le profil.
+- `P` ouvre `ProfileOverlay` : liste des profils, taille, blocs communs /
+  spécifiques, détail par bloc, avertissements. Dans l'overlay : `e` édite
+  `contexts.toml`, `d` ouvre le dossier des blocs, `r` recharge, `c` copie
+  l'ID du profil.
 - `E` ouvre `contexts.toml` dans l'éditeur configuré.
 
 ### Key bindings
@@ -224,6 +228,7 @@ complete per-tab command list.
 | `e` | Open the selected folder in the configured editor (`codium` by default) |
 | `y` | Copy the selected session/project folder path to the clipboard |
 | `n` | Create a new OpenCode session in a chosen directory with a context profile |
+| `P` | Open the context-profile manager |
 | `E` | Open `~/.config/aliases_menu/contexts.toml` in the configured editor |
 | `h` | Show `man` page (alias/tool), function body, or the equivalent `opencode --session` command |
 | `r` | Reload source files and, if already loaded, tools and opencode sessions |
