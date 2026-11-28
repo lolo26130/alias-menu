@@ -89,9 +89,10 @@ sessions_view = "date"     # "date" ou "tree"
   `~/.config/aliases_menu/contexts/`.
 - Profils fournis : `python-uv`, `pyqt6`, `textual`.
 - `n` : nouvelle session OpenCode dans un dossier choisi (saisie + sous-dossiers
-  suggérés), avec choix d’un profil, aperçu et taille. Le profil est attaché à
-  la session, puis `opencode --session <id>` s’ouvre dans un nouvel onglet
-  Konsole.
+  suggérés), avec choix d’un profil, aperçu et taille. L’aperçu distingue les
+  blocs communs à tous les profils et les blocs spécifiques au profil ; il est
+  scrollable (molette ou PageDown). Le profil est attaché à la session, puis
+  `opencode --session <id>` s’ouvre dans un nouvel onglet Konsole.
 - `E` : ouvre `contexts.toml` dans Codium pour éditer les profils.
 - Phase suivante : possibilité d’écrire un `AGENTS.md` dans le dossier cible,
   avec sauvegarde/fusion.

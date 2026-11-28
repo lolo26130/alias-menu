@@ -196,6 +196,10 @@ dossier sélectionné, sinon le chemin est ajouté à la fin.
 - `n` ouvre `NewSessionOverlay` : titre, dossier (saisie + sous-dossiers
   suggérés), choix d'un profil, aperçu et taille. La session est créée via
   `POST /api/session` avec `location.directory`.
+  L'aperçu est scrollable (molette) et revient en haut à chaque changement de
+  profil ; il affiche le profil, la liste des blocs, puis sépare les **blocs
+  communs à tous les profils** des **blocs spécifiques au profil**, chaque bloc
+  étant précédé de son identifiant.
 - Le profil est attaché à la session via
   `PUT /api/experimental/session/<id>/instructions/entries/aliases-menu-profile`
   (API expérimentale), puis `opencode --session <id>` est lancé dans un nouvel

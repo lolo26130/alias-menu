@@ -4143,7 +4143,8 @@ class NewSessionOverlay(ModalScreen):
     #new-session-title { text-style: bold; color: $accent; padding-bottom: 1; }
     .new-session-label { text-style: bold; color: $accent; padding-top: 1; }
     #dir-list, #profile-list { height: 7; border: tall $accent; }
-    #profile-preview { height: 12; border: tall $accent; padding: 0 1; }
+    #profile-preview { height: 16; border: tall $accent; padding: 0 1; }
+    #profile-preview-text { height: auto; }
     #new-session-error { color: $error; height: auto; }
     #new-session-buttons { height: 3; align: right middle; }
     #new-session-buttons Button { margin-left: 2; }
@@ -4167,6 +4168,11 @@ class NewSessionOverlay(ModalScreen):
             pass
         self._dirs = directories
         self._profile_index = 1 if profiles else 0
+        self._common_ids: set[str] = (
+            set.intersection(*(set(block.id for block in profile.blocks)
+                               for profile in profiles))
+            if profiles else set()
+        )
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="new-session-panel"):
@@ -4187,12 +4193,13 @@ class NewSessionOverlay(ModalScreen):
             )
             yield Static("Profil de contexte", classes="new-session-label")
             yield OptionList(*self._profile_labels(), id="profile-list")
-            yield Static("", id="profile-preview", markup=False)
+            with VerticalScroll(id="profile-preview"):
+                yield Static("", id="profile-preview-text", markup=False)
             yield Static("\n".join(self._errors), id="new-session-error", markup=False)
             with Horizontal(id="new-session-buttons"):
                 yield Button("Créer", variant="primary", id="create-session")
                 yield Button("Annuler", id="cancel-session")
-            yield Static("[dim]Ctrl+S créer  ·  Échap annuler[/dim]",
+            yield Static("[dim]Ctrl+S créer  ·  Échap annuler  ·  molette / PageDown dans l’aperçu[/dim]",
                          id="new-session-hint")
 
     def _dir_label(self, path: Path, index: int) -> str:
@@ -4238,23 +4245,48 @@ class NewSessionOverlay(ModalScreen):
             self.action_cancel()
 
     def _update_preview(self) -> None:
-        preview = self.query_one("#profile-preview", Static)
+        preview = self.query_one("#profile-preview", VerticalScroll)
+        text = self.query_one("#profile-preview-text", Static)
         if not self._profiles or self._profile_index <= 0:
-            preview.update(
+            text.update(
                 "Aucun contexte supplémentaire.\n"
                 "Les AGENTS.md du dossier et de ses parents seront utilisés."
             )
+            preview.scroll_home(animate=False, immediate=True)
             return
         profile = self._profiles[self._profile_index - 1]
-        content = profile.content
-        if len(content) > 2400:
-            content = content[:2399].rstrip() + "…"
-        preview.update(
-            f"Profil : {profile.title}\n"
-            f"{profile.description}\n"
-            f"{profile.lines} ligne(s) · {len(profile.blocks)} bloc(s)\n\n"
-            f"{content}"
-        )
+        common_blocks = [
+            block for block in profile.blocks if block.id in self._common_ids
+        ]
+        specific_blocks = [
+            block for block in profile.blocks if block.id not in self._common_ids
+        ]
+        lines = [
+            f"Profil : {profile.title}",
+            profile.description,
+            f"{profile.lines} ligne(s) · {len(profile.blocks)} bloc(s) · "
+            f"{len(common_blocks)} commun(s) · {len(specific_blocks)} spécifique(s)",
+            "Blocs : " + "  ·  ".join(block.id for block in profile.blocks),
+        ]
+        if common_blocks:
+            lines += ["", f"══ Blocs communs à tous les profils ({len(common_blocks)}) ══"]
+            for block in common_blocks:
+                lines.append(f"──── {block.id} ────")
+                lines.append(block.body.strip())
+                lines.append("")
+        if specific_blocks:
+            lines += ["", f"══ Blocs spécifiques à ce profil ({len(specific_blocks)}) ══"]
+            for block in specific_blocks:
+                lines.append(f"──── {block.id} ────")
+                lines.append(block.body.strip())
+                lines.append("")
+        else:
+            lines += [
+                "",
+                "Aucun bloc spécifique : ce profil est entièrement composé de blocs communs.",
+            ]
+        text.update("\n".join(lines).rstrip())
+        preview.scroll_home(animate=False, immediate=True)
 
     def action_create(self) -> None:
         raw = self.query_one("#dir-input", Input).value.strip()
