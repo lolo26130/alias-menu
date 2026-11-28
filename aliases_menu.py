@@ -1132,15 +1132,18 @@ def _opencode_api(method: str, path: str, cwd: Path | None = None,
     return None
 
 
-def list_opencode_sessions() -> list[dict] | None:
-    """Toutes les sessions racines (hors sous-agents et archivées), de la plus récente
-    à la plus ancienne. None si l'API est injoignable."""
+def list_opencode_sessions(archived: bool | None = False) -> list[dict] | None:
+    """Toutes les sessions racines (hors sous-agents), de la plus récente à la
+    plus ancienne. `archived=False` exclut les archivées, `True` ne retourne
+    que les archivées, `None` retourne les deux. None si l'API est injoignable."""
     sessions: list[dict] = []
     seen: set[str] = set()
     cursor: str | None = None
     got_response = False
     for _ in range(20):
-        path = "/api/session?limit=100&parentID=null&archived=false"
+        path = "/api/session?limit=100&parentID=null"
+        if archived is not None:
+            path += "&archived=" + ("true" if archived else "false")
         if cursor:
             path += "&cursor=" + quote(cursor, safe="")
         data = _opencode_api("GET", path)
@@ -1153,6 +1156,8 @@ def list_opencode_sessions() -> list[dict] | None:
             if sid and sid not in seen:
                 seen.add(sid)
                 s.setdefault("type", "session")
+                if archived is not None:
+                    s.setdefault("_archived", archived)
                 sessions.append(s)
         cursor = (data.get("cursor") or {}).get("next")
         # Le serveur renvoie parfois un curseur "next" alors que la page suivante est vide.
@@ -4670,6 +4675,8 @@ class AliasMenu(App):
         Binding("i",          "git_info", "Git", show=False),
         Binding("e",          "open_editor", "Codium", show=False),
         Binding("y",          "copy_path", "Copier le chemin", show=False),
+        Binding("z",          "archive_session", "Archiver / désarchiver", show=False),
+        Binding("Z",          "toggle_archive_view", "Vue archives", show=False),
         Binding("n",          "new_session", "Nouvelle session", show=False),
         Binding("E",          "edit_contexts", "Profils de contexte", show=False),
         Binding("P",          "show_profiles", "Profils", show=False),
@@ -4733,6 +4740,7 @@ class AliasMenu(App):
         self._sessions_tui: set[str] = set()
         self._local_instances: dict = {"by_session": {}, "unidentified": 0}
         self._sessions_error: str | None = None
+        self._show_archived = False
         self.app_config = load_app_config()
         self._sessions_view = self.app_config["sessions_view"]
         self.migration_entries: list[dict] = []
@@ -5009,7 +5017,7 @@ class AliasMenu(App):
         self._sessions_error = None
         self._status("Chargement des sessions opencode…")
         if Path(OPENCODE_BIN).exists():
-            sessions = list_opencode_sessions()
+            sessions = list_opencode_sessions(archived=self._show_archived)
         else:
             sessions = None
             self._sessions_error = (
@@ -5063,6 +5071,8 @@ class AliasMenu(App):
         directory = (session.get("location") or {}).get("directory") or "?"
         session_id = session.get("id") or ""
         title = escape(_truncate(session.get("title") or "(sans titre)", 64))
+        if session.get("_archived"):
+            title = "[magenta]🗄[/magenta] " + title
         cells = [
             "[bold green] [SPC] [/bold green]",
             title,
@@ -5145,7 +5155,11 @@ class AliasMenu(App):
 
         if not self.sessions_entries:
             row = [""] * ncols
-            row[1] = "[dim]Aucune session opencode trouvée.[/dim]"
+            row[1] = (
+                "[dim]Aucune session archivée.[/dim]"
+                if self._show_archived
+                else "[dim]Aucune session opencode trouvée.[/dim]"
+            )
             t.add_row(*row)
             self._session_rows.append(None)
             return
@@ -5264,9 +5278,10 @@ class AliasMenu(App):
         n_active = sum(1 for s in sessions if s.get("id") in self._sessions_active)
         n_tui = sum(1 for s in sessions if s.get("id") in self._sessions_tui)
         n_unidentified = (self._local_instances or {}).get("unidentified", 0)
+        view_label = "archives" if self._show_archived else self._sessions_view
         self._status(
             f"{n} sessions · {n_active} agent · {n_tui} TUI · "
-            f"{n_unidentified} non id. · vue {self._sessions_view}"
+            f"{n_unidentified} non id. · vue {view_label}"
         )
 
     # ── migration / audit loader ─────────────────────────────────────────────
@@ -5481,7 +5496,8 @@ class AliasMenu(App):
                 "[Espace] reprendre  ·  [o] instance  ·  [v] vue date/arbre  ·  "
                 "[e] codium  ·  [i] git  ·  [s] stats  ·  [d] docs\n"
                 "[a] AGENTS  ·  [c] config  ·  [t] arbre  ·  [x] supprimer  ·  "
-                "[h] aide  ·  [y] chemin  ·  [n] session  ·  [P] profils  ·  [E] contexts  ·  [r] recharger  ·  [Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
+                "[z] archiver  ·  [Z] archives  ·  [h] aide  ·  [y] chemin  ·  [n] session  ·  "
+                "[P] profils  ·  [E] contexts  ·  [r] recharger  ·  [Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
             )
         if active == "tab-migration":
             return (
@@ -5897,12 +5913,48 @@ class AliasMenu(App):
         title = escape(f"◆ opencode.json — {_short_path(directory)}")
         self.push_screen(ReadmeOverlay(title, text, markup=False, hint="c"))
 
+    def action_archive_session(self) -> None:
+        if self._active_tab() != "tab-opencode":
+            return
+        entry = self._current()
+        if not entry:
+            self._status("Sélectionne une session à archiver")
+            return
+        session_id = entry.get("id")
+        if not session_id:
+            return
+        if session_id in list_active_sessions():
+            self._status("Session active — arrête-la avant de l'archiver")
+            return
+        archive = not self._show_archived
+        result = _opencode_api(
+            "PATCH", f"/api/session/{session_id}",
+            data={"archived": archive},
+        )
+        if result is None:
+            self._status("Échec de l'archivage — session inchangée")
+            return
+        title = entry.get("title") or session_id
+        self._load_sessions()
+        self._status(
+            f"Session {'archivée' if archive else 'désarchivée'} : {title}"
+        )
+
+    def action_toggle_archive_view(self) -> None:
+        if self._active_tab() != "tab-opencode":
+            return
+        self._show_archived = not self._show_archived
+        self._load_sessions()
+
     def action_delete_session(self) -> None:
         if self._active_tab() != "tab-opencode":
             return
         entry = self._current()
         if not entry:
             self._status("Sélectionne une session à supprimer")
+            return
+        if entry.get("id") in list_active_sessions():
+            self._status("Session active — arrête-la avant de la supprimer")
             return
         title = entry.get("title") or entry.get("id", "?")
         directory = (entry.get("location") or {}).get("directory") or "?"
@@ -5920,6 +5972,9 @@ class AliasMenu(App):
     def _delete_session(self, session: dict) -> None:
         session_id = session.get("id")
         if not session_id:
+            return
+        if session_id in list_active_sessions():
+            self._status("Session active — suppression annulée")
             return
         if _opencode_api("DELETE", f"/api/session/{session_id}") is None:
             self._status("Échec de la suppression — session conservée")

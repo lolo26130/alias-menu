@@ -105,7 +105,13 @@ opencode api GET '/api/session/active'
   prompts and last assistant text, fetched with `?type=user&limit=5&order=desc`
   and the same for assistant messages).
 - `x` deletes a session after a `ConfirmOverlay`; deletion goes through
-  `DELETE /api/session/<id>` and also removes subagents.
+  `DELETE /api/session/<id>` and also removes subagents. An **active** session
+  is refused before the confirmation (and rechecked at deletion time).
+- `z` archives the selected session (`PATCH /api/session/<id>` with
+  `archived: true`) or unarchives it when the archive view is active. Active
+  sessions are refused.
+- `Z` toggles the **archive-only** view (`archived=true`); archived sessions are
+  marked `🗄` and can be unarchived with `z`.
 
 ### opencode documents (`d`, `a`, `c`)
 
@@ -237,7 +243,9 @@ complete per-tab command list.
 | `d` | Show README overlay (tools), opencode documents (session), or Claude/OpenCode documents (Migration) |
 | `a` | Show AGENTS.md / existing CLAUDE.md files for the selection (or cwd) |
 | `c` | Show global and project opencode.json(c) files for the selection (or cwd) |
-| `x` | Delete the selected opencode session (confirmation required) |
+| `x` | Delete the selected opencode session (confirmation required; active sessions refused) |
+| `z` | Archive the selected session, or unarchive it in the archive view (active sessions refused) |
+| `Z` | Toggle the archive-only session view |
 | `C` | Convert the selected Migration scope from Claude Code to OpenCode (preview + confirmation) |
 | `A` | Audit the selected Migration scope against best practices |
 | `m` / `M` | Package module structure — terminal text / HTML in browser |

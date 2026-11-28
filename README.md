@@ -47,7 +47,12 @@ de chaque commande.
   `opencode.json` / `opencode.jsonc` global et projet).
 - `a` : uniquement `AGENTS.md` / `CLAUDE.md` ; `c` : uniquement la configuration.
 - `t` : arbre du répertoire de la session.
-- `x` : supprime la session après confirmation.
+- `x` : supprime la session après confirmation. Une session **active** est
+  refusée avant la confirmation.
+- `z` : archive la session (ou la désarchive si tu es dans la vue archives).
+  Une session active est refusée.
+- `Z` : bascule la vue **archives uniquement** (`archived=true`). Les sessions
+  archivées sont marquées `🗄` et peuvent être désarchivées avec `z`.
 - `Ctrl+→` / `Ctrl+←` : change d'onglet (clic souris aussi possible)
 
 ### Onglet Migration
