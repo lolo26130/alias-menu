@@ -9,6 +9,8 @@ de chaque commande.
 ## Fonctionnalités
 
 - Onglets **Alias**, **Fonctions**, **packages pip/uv**, **Duplicates**, **opencode** et **Migration**
+- La barre de statut affiche, pour l’onglet courant, toutes les touches disponibles
+  (ligne 1 : informations + commandes principales ; ligne 2 : commandes secondaires)
 - Sections visuelles regroupant les commandes (détectées automatiquement à partir
   des blocs `#===...===` dans les fichiers source)
 - `Space` : lance l'alias / la fonction sélectionnée
@@ -30,6 +32,16 @@ de chaque commande.
 - `o` : ouvre/focus l’instance TUI existante (onglet Konsole exact si possible,
   sinon fenêtre terminal, sinon commande copiée dans le presse-papiers). Si
   aucune instance n’est ouverte, reprend la session ici.
+- `v` : bascule la vue **date** (liste plate par période) / **arbre des
+  dossiers** (hiérarchie récursive).
+- Colonne **Git** : branche, nombre de fichiers modifiés/non suivis, avance/retard,
+  et `↰` si le dépôt est dans un dossier parent. `i` ouvre le rapport Git complet
+  (racine du dépôt, branche, upstream, remote de push, dernier commit, fichiers).
+- `e` : ouvre le dossier sélectionné dans l’éditeur configuré (`codium` par
+  défaut) — voir `~/.config/aliases_menu/config.toml`.
+- Colonne **Projet** : libellé compact (`…/parent/projet`), désambiguïsé si deux
+  projets partagent le même suffixe. Le survol de la table affiche le chemin
+  complet ; `y` copie le chemin dans le presse-papiers.
 - `s` : statistiques de la session (coût, tokens, derniers prompts, dernière réponse).
 - `d` : affiche les documents de la session (`AGENTS.md`, `CLAUDE.md` existants,
   `opencode.json` / `opencode.jsonc` global et projet).
@@ -58,6 +70,31 @@ La conversion couvre `CLAUDE.md`, `CLAUDE.local.md`, les permissions de
 `.claude/settings*.json`, les commandes, agents, skills, règles, MCP, et
 conserve les éléments non convertis (hooks, env, modèles Claude…) dans les
 avertissements et la sauvegarde.
+
+### Configuration d’aliases_menu
+
+Fichier `~/.config/aliases_menu/config.toml` :
+
+```toml
+editor = "codium"          # commande de la touche e
+sessions_view = "date"     # "date" ou "tree"
+```
+
+`editor` accepte des arguments (`"codium --new-window"`) et le placeholder
+`{path}` ; sinon le chemin sélectionné est ajouté à la fin.
+
+### Profils de contexte OpenCode
+
+- Catalogue : `~/.config/aliases_menu/contexts.toml` et blocs Markdown dans
+  `~/.config/aliases_menu/contexts/`.
+- Profils fournis : `python-uv`, `pyqt6`, `textual`.
+- `n` : nouvelle session OpenCode dans un dossier choisi (saisie + sous-dossiers
+  suggérés), avec choix d’un profil, aperçu et taille. Le profil est attaché à
+  la session, puis `opencode --session <id>` s’ouvre dans un nouvel onglet
+  Konsole.
+- `E` : ouvre `contexts.toml` dans Codium pour éditer les profils.
+- Phase suivante : possibilité d’écrire un `AGENTS.md` dans le dossier cible,
+  avec sauvegarde/fusion.
 
 ## Installation / usage
 

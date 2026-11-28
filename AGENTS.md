@@ -83,6 +83,22 @@ opencode api GET '/api/session/active'
   `wmctrl`) when available, otherwise the terminal window, otherwise copies the
   `cd … && opencode --session …` command to the clipboard. If no TUI is running,
   it resumes the session in the current terminal.
+- `v` switches the session table between the default **date** view (flat list
+  grouped by Aujourd'hui / Hier / 7 jours / 30 jours / Plus ancien) and a
+  recursive **folder tree** view. The default is read from
+  `sessions_view` in `~/.config/aliases_menu/config.toml`.
+- The **Git** column shows the current branch, dirty/untracked count, ahead /
+  behind markers, and `↰` when the repository root is in a parent folder.
+  `i` opens the full Git report (repo root, branch, upstream, push remote,
+  last commit, changed files).
+- `e` opens the selected folder in the editor configured by `editor` in
+  `~/.config/aliases_menu/config.toml` (default `codium`). The value is parsed
+  with shell-like quoting; `{path}` is replaced if present, otherwise the path
+  is appended.
+- The date view's **Projet** column uses a compact path label (last segments,
+  `…/parent/project`), disambiguated when two projects share a suffix. Hovering
+  the table shows the full directory in a tooltip; `y` copies the full path to
+  the clipboard.
 - `Espace` resumes a session with `opencode --session <id>` and
   `cwd=location.directory`. `r` reloads the list.
 - `s` opens `format_session_details()` (metadata, cost, tokens, last 5 user
@@ -160,12 +176,51 @@ Audit details (`audit_project` / `audit_global`):
 - Weighted score: critical=5, warn=3, info=0; warnings count half. The report
   groups findings into CRITIQUE / IMPORTANT / INFO / POINTS FORTS.
 
+### Configuration d'aliases_menu
+
+`~/.config/aliases_menu/config.toml` (créé avec des valeurs par défaut) :
+
+```toml
+editor = "codium"          # commande de la touche e, ex. "codium --new-window"
+sessions_view = "date"     # "date" ou "tree"
+```
+
+`editor` accepte des arguments façon shell ; `{path}` est remplacé par le
+dossier sélectionné, sinon le chemin est ajouté à la fin.
+
+### Profils de contexte (touches `n` / `E`)
+
+- Catalogue : `~/.config/aliases_menu/contexts.toml` + blocs Markdown dans
+  `~/.config/aliases_menu/contexts/<id>.md`.
+- Profils fournis : `python-uv`, `pyqt6`, `textual`.
+- `n` ouvre `NewSessionOverlay` : titre, dossier (saisie + sous-dossiers
+  suggérés), choix d'un profil, aperçu et taille. La session est créée via
+  `POST /api/session` avec `location.directory`.
+- Le profil est attaché à la session via
+  `PUT /api/experimental/session/<id>/instructions/entries/aliases-menu-profile`
+  (API expérimentale), puis `opencode --session <id>` est lancé dans un nouvel
+  onglet Konsole.
+- Aucun `AGENTS.md` n'est encore écrit dans le dossier cible : c'est prévu pour
+  une phase ultérieure, avec sauvegarde/fusion.
+- `E` ouvre `contexts.toml` dans l'éditeur configuré.
+
 ### Key bindings
+
+The bottom status bar is two lines: line 1 combines the current status with the
+primary commands, line 2 lists the remaining commands for the active tab.
+`_status()` only updates the information part; `_status_keys_for()` supplies the
+complete per-tab command list.
 
 | Key | Action |
 |-----|--------|
 | `Space` | Run selected alias/function/tool; on the opencode tab, resume the selected session |
 | `o` | On the opencode tab, focus the running TUI instance (Konsole tab/window, clipboard fallback, or resume if none) |
+| `v` | On the opencode tab, toggle the session view between date and folder tree |
+| `i` | Show the Git report for the selected session/project folder |
+| `e` | Open the selected folder in the configured editor (`codium` by default) |
+| `y` | Copy the selected session/project folder path to the clipboard |
+| `n` | Create a new OpenCode session in a chosen directory with a context profile |
+| `E` | Open `~/.config/aliases_menu/contexts.toml` in the configured editor |
 | `h` | Show `man` page (alias/tool), function body, or the equivalent `opencode --session` command |
 | `r` | Reload source files and, if already loaded, tools and opencode sessions |
 | `t` | Toggle directory tree overlay for the selected tool/session |

@@ -16,11 +16,14 @@ import json
 import os
 import re
 import readline
+import shlex
 import shutil
 import subprocess
 import textwrap
+import time
 import tomllib
 import webbrowser
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -33,13 +36,22 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import DataTable, Footer, Header, Label, Static, TabbedContent, TabPane
+from textual.widgets import (
+    Button, DataTable, Footer, Header, Input, Label, OptionList, Static,
+    TabbedContent, TabPane,
+)
 
 ALIASES_FILE   = Path.home() / ".bash_aliases"
 FUNCTIONS_FILE = Path.home() / ".bash_functions"
 UV_TOOLS_DIR   = Path.home() / ".local" / "share" / "uv" / "tools"
 OPENCODE_BIN   = shutil.which("opencode") or str(Path.home() / ".opencode" / "bin" / "opencode")
 OPENCODE_CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "opencode"
+ALIASES_MENU_CONFIG = (
+    Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    / "aliases_menu" / "config.toml"
+)
+CONTEXTS_CONFIG = ALIASES_MENU_CONFIG.parent / "contexts.toml"
+CONTEXTS_DIR = ALIASES_MENU_CONFIG.parent / "contexts"
 CLAUDE_CONFIG_DIR   = Path.home() / ".claude"
 CLAUDE_GLOBAL_JSON  = Path.home() / ".claude.json"
 # Arborescences scannées pour trouver des projets gérés par uv (pyproject.toml + uv.lock).
@@ -75,9 +87,147 @@ def _short_path(path: str | Path) -> str:
     if best_depth >= 0:
         return best_rel or p.name
     try:
-        return "~/" + str(p.relative_to(Path.home()))
+        relative = p.relative_to(Path.home())
+        return "~" if str(relative) == "." else "~/" + str(relative)
     except ValueError:
         return str(p)
+
+
+def _project_label(path: str | Path, segments: int = 2) -> str:
+    """Libellé court d'un projet, en gardant les derniers segments du chemin."""
+    short = _short_path(path)
+    if segments <= 2 and len(short) <= 38 and short.count("/") <= 1:
+        return short
+    parts = Path(path).parts
+    if len(parts) > segments:
+        return "…/" + "/".join(parts[-segments:])
+    return "…/" + "/".join(parts) if parts else short
+
+
+def _compact_project_labels(paths: list[str]) -> dict[str, str]:
+    """Libellés courts, désambiguïsés en ajoutant des segments si nécessaire."""
+    labels = {path: _project_label(path, 2) for path in paths}
+    for _ in range(6):
+        groups: dict[str, list[str]] = {}
+        for path, label in labels.items():
+            groups.setdefault(label, []).append(path)
+        duplicates = [group for group in groups.values() if len(group) > 1]
+        if not duplicates:
+            break
+        for group in duplicates:
+            for path in group:
+                current = labels[path]
+                used = current[2:].count("/") + 1 if current.startswith("…/") else 1
+                labels[path] = _project_label(path, max(3, used + 1))
+    return labels
+
+
+def load_app_config() -> dict:
+    """Configuration globale d'aliases_menu (éditeur, vue par défaut)."""
+    data: dict = {}
+    if ALIASES_MENU_CONFIG.is_file():
+        try:
+            data = tomllib.loads(ALIASES_MENU_CONFIG.read_text())
+        except (OSError, tomllib.TOMLDecodeError):
+            data = {}
+    editor = data.get("editor")
+    if not isinstance(editor, str) or not editor.strip():
+        editor = "codium"
+    view = data.get("sessions_view")
+    if view not in ("date", "tree"):
+        view = "date"
+    return {"editor": editor, "sessions_view": view}
+
+
+@dataclass(frozen=True)
+class ContextBlock:
+    id: str
+    title: str
+    body: str
+    path: Path
+
+
+@dataclass(frozen=True)
+class ContextProfile:
+    id: str
+    title: str
+    description: str
+    blocks: tuple[ContextBlock, ...]
+
+    @property
+    def lines(self) -> int:
+        return sum(len(block.body.splitlines()) for block in self.blocks)
+
+    @property
+    def content(self) -> str:
+        return "\n\n".join(block.body.strip() for block in self.blocks)
+
+    @property
+    def summary(self) -> str:
+        detail = self.description or ", ".join(block.id for block in self.blocks)
+        return f"{self.title} — {detail} ({self.lines} lignes)"
+
+
+def load_context_profiles() -> tuple[list[ContextProfile], list[str]]:
+    """Charge contexts.toml et les blocs Markdown associés."""
+    profiles: list[ContextProfile] = []
+    errors: list[str] = []
+    if not CONTEXTS_CONFIG.is_file():
+        return [], [f"fichier absent : {_tilde(CONTEXTS_CONFIG)}"]
+    try:
+        data = tomllib.loads(CONTEXTS_CONFIG.read_text())
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        return [], [f"{_tilde(CONTEXTS_CONFIG)} invalide : {exc}"]
+
+    entries = data.get("profiles")
+    if not isinstance(entries, dict):
+        return [], ["aucune section [profiles] dans contexts.toml"]
+    base_dir = CONTEXTS_DIR.resolve()
+    for profile_id, raw in entries.items():
+        if not isinstance(raw, dict):
+            errors.append(f"profil {profile_id} invalide")
+            continue
+        block_ids = raw.get("blocks") or []
+        if not isinstance(block_ids, list):
+            errors.append(f"profil {profile_id} : blocks doit être une liste")
+            continue
+        blocks: list[ContextBlock] = []
+        for block_id in block_ids:
+            block_id = str(block_id)
+            path = CONTEXTS_DIR / f"{block_id}.md"
+            try:
+                path.resolve().relative_to(base_dir)
+            except (OSError, ValueError):
+                errors.append(f"{profile_id} : bloc hors dossier {block_id!r}")
+                continue
+            if not path.is_file():
+                errors.append(f"{profile_id} : bloc absent {block_id!r}")
+                continue
+            body = _read_text(path).strip()
+            if not body:
+                errors.append(f"{profile_id} : bloc vide {block_id!r}")
+                continue
+            title = next(
+                (line[2:].strip() for line in body.splitlines()
+                 if line.startswith("# ")),
+                block_id,
+            )
+            blocks.append(ContextBlock(block_id, title, body, path))
+        if blocks:
+            profiles.append(ContextProfile(
+                id=str(profile_id),
+                title=str(raw.get("title") or profile_id),
+                description=str(raw.get("description") or ""),
+                blocks=tuple(blocks),
+            ))
+        else:
+            errors.append(f"profil {profile_id} : aucun bloc valide")
+    return profiles, errors
+
+
+def compose_profile(profile: ContextProfile) -> str:
+    return profile.content.strip() + "\n"
+
 
 
 def _looks_like_thirdparty(d: Path, roots: list[Path]) -> bool:
@@ -899,12 +1049,16 @@ def render_dir_tree(root: Path, max_depth: int = 3, max_per_dir: int = 40) -> st
 
 # ─── Sessions opencode ────────────────────────────────────────────────────────
 
-def _opencode_api(method: str, path: str, cwd: Path | None = None) -> dict | None:
+def _opencode_api(method: str, path: str, cwd: Path | None = None,
+                  data: dict | None = None) -> dict | None:
     """Appelle l'API locale d'opencode via le CLI (service et auth gérés par lui).
     Retourne le JSON décodé, {} pour une réponse vide, None en cas d'échec."""
+    command = [OPENCODE_BIN, "api", method, path]
+    if data is not None:
+        command += ["--data", json.dumps(data, ensure_ascii=False)]
     try:
         result = subprocess.run(
-            [OPENCODE_BIN, "api", method, path],
+            command,
             cwd=str(cwd) if cwd else None,
             capture_output=True, text=True, timeout=20,
         )
@@ -1192,6 +1346,197 @@ def _focus_opencode_instance(info: dict) -> tuple[bool, str]:
     return False, f"commande : {command}"
 
 
+def _git_run(directory: Path, args: list[str], timeout: float = 5):
+    env = os.environ.copy()
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env.setdefault("GIT_OPTIONAL_LOCKS", "0")
+    try:
+        return subprocess.run(
+            ["git", "-C", str(directory), *args],
+            capture_output=True, text=True, timeout=timeout, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+_GIT_CACHE: dict[str, tuple[float, dict]] = {}
+_GIT_CACHE_TTL = 20.0
+
+
+def git_snapshot(directory: Path, force: bool = False) -> dict:
+    """Résumé git rapide du dossier, en remontant vers les parents."""
+    key = str(directory)
+    now = time.time()
+    if not force:
+        cached = _GIT_CACHE.get(key)
+        if cached and now - cached[0] < _GIT_CACHE_TTL:
+            return cached[1]
+
+    result: dict = {"repo": None, "directory": str(directory)}
+    if not directory.is_dir():
+        result["error"] = "répertoire introuvable"
+        _GIT_CACHE[key] = (now, result)
+        return result
+
+    rev = _git_run(directory, ["rev-parse", "--show-toplevel"])
+    if rev is None:
+        result["error"] = "git introuvable"
+        _GIT_CACHE[key] = (now, result)
+        return result
+    if rev.returncode != 0:
+        _GIT_CACHE[key] = (now, result)
+        return result
+
+    root_text = rev.stdout.strip()
+    if not root_text:
+        _GIT_CACHE[key] = (now, result)
+        return result
+    root = Path(root_text)
+    result["repo"] = str(root)
+
+    branch_run = _git_run(directory, ["rev-parse", "--abbrev-ref", "HEAD"])
+    branch = branch_run.stdout.strip() if branch_run and branch_run.returncode == 0 else "HEAD"
+    result["branch"] = branch or "HEAD"
+
+    status_run = _git_run(
+        directory, ["status", "--porcelain=v1", "--branch"]
+    )
+    status_lines: list[str] = []
+    header = ""
+    if status_run and status_run.returncode == 0:
+        all_lines = status_run.stdout.splitlines()
+        if all_lines and all_lines[0].startswith("##"):
+            header = all_lines[0]
+            status_lines = all_lines[1:]
+        else:
+            status_lines = all_lines
+    result["untracked"] = sum(1 for line in status_lines if line.startswith("??"))
+    result["changed"] = len(status_lines) - result["untracked"]
+    result["ahead"] = 0
+    result["behind"] = 0
+    result["upstream"] = ""
+    if "..." in header:
+        result["upstream"] = header.split("...", 1)[1].split(" ", 1)[0].strip()
+    bracket = re.search(r"\[(.*?)\]", header)
+    if bracket:
+        for part in bracket.group(1).split(","):
+            part = part.strip()
+            if part.startswith("ahead "):
+                try:
+                    result["ahead"] = int(part[6:])
+                except ValueError:
+                    pass
+            elif part.startswith("behind "):
+                try:
+                    result["behind"] = int(part[7:])
+                except ValueError:
+                    pass
+
+    remote_run = _git_run(directory, ["remote", "-v"])
+    remotes = remote_run.stdout.splitlines() if remote_run and remote_run.returncode == 0 else []
+    result["remotes"] = remotes
+    result["remote"] = ""
+    for line in remotes:
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "origin" and "(push)" in line:
+            result["remote"] = parts[1]
+            break
+    if not result["remote"]:
+        for line in remotes:
+            parts = line.split()
+            if len(parts) >= 2 and "(push)" in line:
+                result["remote"] = parts[1]
+                break
+
+    try:
+        depth = len(directory.resolve().relative_to(root.resolve()).parts)
+    except (OSError, ValueError):
+        depth = 0
+    result["depth"] = depth
+    result["status_lines"] = status_lines[:80]
+    _GIT_CACHE[key] = (now, result)
+    return result
+
+
+def git_cell(snapshot: dict) -> str:
+    if not snapshot.get("repo"):
+        return "[dim]—[/dim]"
+    branch = str(snapshot.get("branch") or "HEAD")
+    if branch == "HEAD":
+        branch = "detached"
+    branch = _truncate(branch, 18)
+    bits = [branch]
+    total_changes = snapshot.get("changed", 0) + snapshot.get("untracked", 0)
+    if total_changes:
+        bits.append(f"●{total_changes}")
+    if snapshot.get("ahead"):
+        bits.append(f"↑{snapshot['ahead']}")
+    if snapshot.get("behind"):
+        bits.append(f"↓{snapshot['behind']}")
+    prefix = "↰" if snapshot.get("depth", 0) > 0 else ""
+    text = escape(prefix + "".join(bits))
+    color = "yellow" if any(
+        snapshot.get(key) for key in ("changed", "untracked", "ahead", "behind")
+    ) else "green"
+    return f"[{color}]{text}[/{color}]"
+
+
+def git_info_text(directory: Path, snapshot: dict | None = None) -> str:
+    snapshot = snapshot or git_snapshot(directory, force=True)
+    lines = [f"Dossier : {_tilde(directory)}", ""]
+    if snapshot.get("error"):
+        lines.append(f"Erreur : {snapshot['error']}")
+        return "\n".join(lines)
+    root = snapshot.get("repo")
+    if not root:
+        lines += [
+            "Aucun dépôt git trouvé dans ce dossier ni dans ses parents.",
+            "",
+            "Le dossier n'est donc pas suivi par git.",
+        ]
+        return "\n".join(lines)
+
+    depth = snapshot.get("depth", 0)
+    root_path = Path(root)
+    if depth == 0:
+        location = "racine du dépôt"
+    else:
+        location = f"parent à {depth} niveau(x) au-dessus du dossier"
+    lines += [
+        f"Dépôt    : {_tilde(root_path)}  ({location})",
+        f"Branche  : {'HEAD (detached)' if snapshot.get('branch') == 'HEAD' else (snapshot.get('branch') or '—')}",
+        f"Upstream : {snapshot.get('upstream') or 'aucun (branche non suivie)'}",
+        f"Remote   : {snapshot.get('remote') or 'aucun remote de push configuré'}",
+        "",
+        "État",
+        f"  modifiés/suivis : {snapshot.get('changed', 0)}",
+        f"  non suivis      : {snapshot.get('untracked', 0)}",
+        f"  en avance       : {snapshot.get('ahead', 0)}",
+        f"  en retard       : {snapshot.get('behind', 0)}",
+    ]
+    if not snapshot.get("changed") and not snapshot.get("untracked"):
+        lines.append("  arbre de travail propre")
+    else:
+        lines += ["", f"Fichiers ({len(snapshot.get('status_lines') or [])} affiché(s))"]
+        for item in snapshot.get("status_lines") or []:
+            lines.append(f"  {item}")
+        total = snapshot.get("changed", 0) + snapshot.get("untracked", 0)
+        shown = len(snapshot.get("status_lines") or [])
+        if total > shown:
+            lines.append(f"  … {total - shown} de plus")
+
+    log_run = _git_run(root_path, ["log", "-1", "--format=%h %s"])
+    if log_run and log_run.returncode == 0 and log_run.stdout.strip():
+        lines += ["", f"Dernier commit : {log_run.stdout.strip()}"]
+
+    remotes = snapshot.get("remotes") or []
+    if remotes:
+        lines += ["", "Remotes"]
+        for line in remotes:
+            lines.append(f"  {line}")
+    return "\n".join(lines)
+
+
 def session_messages(session_id: str, **params) -> list[dict]:
     """Messages d'une session, filtrés via les paramètres de l'API."""
     query = urlencode(params)
@@ -1245,6 +1590,11 @@ def _human_duration(ms: int | float | None) -> str:
 def _truncate(text: str, limit: int) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def _truncate_left(text: str, limit: int) -> str:
+    """Tronque en gardant la fin (utile pour les chemins)."""
+    return text if len(text) <= limit else "…" + text[-(limit - 1):]
 
 
 def _session_model_label(session: dict) -> str:
@@ -1331,7 +1681,8 @@ def format_session_details(session: dict) -> str:
 
 def _tilde(path: Path) -> str:
     try:
-        return "~/" + str(path.relative_to(Path.home()))
+        relative = path.relative_to(Path.home())
+        return "~" if str(relative) == "." else "~/" + str(relative)
     except ValueError:
         return str(path)
 
@@ -3652,6 +4003,7 @@ class ReadmeOverlay(ModalScreen):
         Binding("s",      "dismiss_overlay", "Fermer", show=False),
         Binding("a",      "dismiss_overlay", "Fermer", show=False),
         Binding("c",      "dismiss_overlay", "Fermer", show=False),
+        Binding("i",      "dismiss_overlay", "Fermer", show=False),
         Binding("A",      "dismiss_overlay", "Fermer", show=False),
         Binding("C",      "dismiss_overlay", "Fermer", show=False),
         Binding("escape", "dismiss_overlay", "Fermer", show=True),
@@ -3770,6 +4122,170 @@ class ConversionOverlay(ModalScreen):
         self.dismiss(False)
 
 
+class NewSessionOverlay(ModalScreen):
+    """Création d'une session OpenCode dans un dossier, avec profil de contexte."""
+
+    BINDINGS = [
+        Binding("ctrl+s", "create", "Créer", show=True),
+        Binding("escape", "cancel", "Annuler", show=True),
+        Binding("q",      "cancel", "Annuler", show=False),
+    ]
+
+    CSS = """
+    NewSessionOverlay { align: center middle; }
+    #new-session-panel {
+        width: 92%;
+        height: 90%;
+        border: thick $accent;
+        background: $panel;
+        padding: 1 2;
+    }
+    #new-session-title { text-style: bold; color: $accent; padding-bottom: 1; }
+    .new-session-label { text-style: bold; color: $accent; padding-top: 1; }
+    #dir-list, #profile-list { height: 7; border: tall $accent; }
+    #profile-preview { height: 12; border: tall $accent; padding: 0 1; }
+    #new-session-error { color: $error; height: auto; }
+    #new-session-buttons { height: 3; align: right middle; }
+    #new-session-buttons Button { margin-left: 2; }
+    #new-session-hint { color: $text-muted; }
+    """
+
+    def __init__(self, base: Path, profiles: list[ContextProfile],
+                 errors: list[str] | None = None) -> None:
+        super().__init__()
+        self._base = base
+        self._profiles = profiles
+        self._errors = errors or []
+        directories = [base]
+        try:
+            directories += sorted(
+                (child for child in base.iterdir()
+                 if child.is_dir() and not child.name.startswith(".")),
+                key=lambda child: child.name.lower(),
+            )
+        except OSError:
+            pass
+        self._dirs = directories
+        self._profile_index = 1 if profiles else 0
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="new-session-panel"):
+            yield Static("[bold bright_cyan]◆ Nouvelle session OpenCode[/bold bright_cyan]",
+                         id="new-session-title")
+            yield Static("Titre", classes="new-session-label")
+            yield Input(
+                value=f"{self._base.name} — nouvelle session",
+                id="title-input",
+            )
+            yield Static("Dossier de la session", classes="new-session-label")
+            yield Input(value=str(self._base), id="dir-input")
+            yield Static("Répertoires suggérés", classes="new-session-label")
+            yield OptionList(
+                *[escape(self._dir_label(path, index))
+                  for index, path in enumerate(self._dirs)],
+                id="dir-list",
+            )
+            yield Static("Profil de contexte", classes="new-session-label")
+            yield OptionList(*self._profile_labels(), id="profile-list")
+            yield Static("", id="profile-preview", markup=False)
+            yield Static("\n".join(self._errors), id="new-session-error", markup=False)
+            with Horizontal(id="new-session-buttons"):
+                yield Button("Créer", variant="primary", id="create-session")
+                yield Button("Annuler", id="cancel-session")
+            yield Static("[dim]Ctrl+S créer  ·  Échap annuler[/dim]",
+                         id="new-session-hint")
+
+    def _dir_label(self, path: Path, index: int) -> str:
+        if index == 0:
+            return f"● {_tilde(path)}  (dossier courant)"
+        return f"  {path.name}/  —  {_tilde(path)}"
+
+    def _profile_labels(self) -> list[str]:
+        labels = ["Aucun — hériter des AGENTS.md existants"]
+        labels += [escape(profile.summary) for profile in self._profiles]
+        return labels
+
+    def on_mount(self) -> None:
+        if self._profiles:
+            self.query_one("#profile-list", OptionList).highlighted = 1
+        self._update_preview()
+        self.query_one("#dir-input", Input).focus()
+
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        if event.option_list.id != "profile-list":
+            return
+        self._profile_index = event.option_index
+        self._update_preview()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_list.id == "dir-list":
+            if 0 <= event.option_index < len(self._dirs):
+                self.query_one("#dir-input", Input).value = str(
+                    self._dirs[event.option_index]
+                )
+        elif event.option_list.id == "profile-list":
+            self._profile_index = event.option_index
+            self._update_preview()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "dir-input":
+            self.query_one("#dir-list", OptionList).focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "create-session":
+            self.action_create()
+        elif event.button.id == "cancel-session":
+            self.action_cancel()
+
+    def _update_preview(self) -> None:
+        preview = self.query_one("#profile-preview", Static)
+        if not self._profiles or self._profile_index <= 0:
+            preview.update(
+                "Aucun contexte supplémentaire.\n"
+                "Les AGENTS.md du dossier et de ses parents seront utilisés."
+            )
+            return
+        profile = self._profiles[self._profile_index - 1]
+        content = profile.content
+        if len(content) > 2400:
+            content = content[:2399].rstrip() + "…"
+        preview.update(
+            f"Profil : {profile.title}\n"
+            f"{profile.description}\n"
+            f"{profile.lines} ligne(s) · {len(profile.blocks)} bloc(s)\n\n"
+            f"{content}"
+        )
+
+    def action_create(self) -> None:
+        raw = self.query_one("#dir-input", Input).value.strip()
+        if not raw:
+            self.query_one("#new-session-error", Static).update("Dossier vide")
+            return
+        path = Path(os.path.expanduser(raw))
+        if not path.is_absolute():
+            path = self._base / path
+        try:
+            path = path.resolve()
+        except OSError:
+            pass
+        if not path.is_dir():
+            self.query_one("#new-session-error", Static).update(
+                f"Répertoire introuvable : {path}"
+            )
+            return
+        title = self.query_one("#title-input", Input).value.strip()
+        if not title:
+            title = f"{path.name} — nouvelle session"
+        profile = (
+            self._profiles[self._profile_index - 1]
+            if 0 < self._profile_index <= len(self._profiles) else None
+        )
+        self.dismiss((path, profile, title))
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class SchemaOverlay(ModalScreen):
     """Affiche la structure interne d'un package par-dessus la liste."""
 
@@ -3864,11 +4380,14 @@ DataTable > .datatable--cursor    { background: $accent;          color: $text; 
 DataTable > .datatable--row-hover { background: $accent-darken-1;              }
 
 #status {
-    height: 1;
+    height: 2;
     padding: 0 2;
     background: $panel;
-    color: $text-muted;
     border-top: solid $accent;
+}
+#status-info, #status-keys {
+    height: 1;
+    color: $text-muted;
 }
 """
 
@@ -3882,6 +4401,12 @@ class AliasMenu(App):
         Binding("q",          "quit",       "Quitter",      show=True),
         Binding("space",      "run_entry",  "▶ Lancer",     show=True),
         Binding("o",          "focus_instance", "Instance", show=False),
+        Binding("v",          "toggle_sessions_view", "Vue date/arbre", show=False),
+        Binding("i",          "git_info", "Git", show=False),
+        Binding("e",          "open_editor", "Codium", show=False),
+        Binding("y",          "copy_path", "Copier le chemin", show=False),
+        Binding("n",          "new_session", "Nouvelle session", show=False),
+        Binding("E",          "edit_contexts", "Profils de contexte", show=False),
         Binding("h",          "show_help",  "? Man/Help",   show=True),
         Binding("r",          "reload",     "Recharger",    show=True),
         Binding("t",          "toggle_view",   "Arbre",   show=True),
@@ -3919,10 +4444,14 @@ class AliasMenu(App):
                 yield DataTable(id="sessions-table", zebra_stripes=True, cursor_type="row")
             with TabPane("  Migration  ", id="tab-migration"):
                 yield DataTable(id="migration-table", zebra_stripes=True, cursor_type="row")
-        yield Label("", id="status", markup=False)
+        with Vertical(id="status"):
+            yield Static("", id="status-info", markup=False)
+            yield Static("", id="status-keys", markup=False)
         yield Footer()
 
     def on_mount(self) -> None:
+        self._status_info = ""
+        self._status_keys = ""
         self._load_aliases()
         self._load_functions()
         self.tools_entries: list[dict] = []
@@ -3938,6 +4467,8 @@ class AliasMenu(App):
         self._sessions_tui: set[str] = set()
         self._local_instances: dict = {"by_session": {}, "unidentified": 0}
         self._sessions_error: str | None = None
+        self.app_config = load_app_config()
+        self._sessions_view = self.app_config["sessions_view"]
         self.migration_entries: list[dict] = []
         self._migration_rows: list[dict | None] = []
         self._migration_loaded = False
@@ -3946,6 +4477,7 @@ class AliasMenu(App):
         self._init_dups_placeholder()
         self._init_sessions_placeholder()
         self._init_migration_placeholder()
+        self._set_status_keys(self._status_keys_for("tab-alias"))
         self.query_one("#alias-table", DataTable).focus()
 
     def _init_tools_placeholder(self) -> None:
@@ -3963,8 +4495,11 @@ class AliasMenu(App):
     def _init_sessions_placeholder(self) -> None:
         t = self.query_one("#sessions-table", DataTable)
         t.clear(columns=True)
-        t.add_columns("  ▶  ", "Titre", "Instance", "Agent · Modèle", "Modifié", "Coût")
-        t.add_row("", "[dim]Active cet onglet pour charger les sessions opencode…[/dim]", "", "", "", "")
+        t.add_columns(
+            "  ▶  ", "Titre", "Instance", "Git", "Projet",
+            "Agent · Modèle", "Modifié", "Coût",
+        )
+        t.add_row("", "[dim]Active cet onglet pour charger les sessions opencode…[/dim]", "", "", "", "", "", "")
 
     def _init_migration_placeholder(self) -> None:
         t = self.query_one("#migration-table", DataTable)
@@ -4004,6 +4539,7 @@ class AliasMenu(App):
     def on_tabbed_content_tab_activated(self, _: TabbedContent.TabActivated) -> None:
         # Utilise tc.active (fiable) plutôt que event.tab.id (préfixé en interne)
         active = self._active_tab()
+        self._set_status_keys(self._status_keys_for(active))
         if active == "tab-alias":
             self.query_one("#alias-table", DataTable).focus()
             n = sum(1 for e in getattr(self, "alias_entries", []) if e["type"] != "section")
@@ -4019,11 +4555,7 @@ class AliasMenu(App):
                 self._load_tools()
                 self._tools_loaded = True
             n = len(self.tools_entries)
-            self._status(
-                f"{n} point(s) d'entrée  ·  [t] arbre  [s] détails  [d] README  ·  "
-                f"[m]/[M] structure interne du package sélectionné (texte/HTML)  ·  "
-                f"[g]/[G] dépendances ENTRE tous les packages (texte/HTML)"
-            )
+            self._status(f"{n} point(s) d'entrée")
         elif active == "tab-dups":
             self.query_one("#dups-table", DataTable).focus()
             if not self._tools_loaded:
@@ -4031,10 +4563,7 @@ class AliasMenu(App):
                 self._load_tools()
                 self._tools_loaded = True
             n = len(self.dups_entries)
-            self._status(
-                f"{n} doublon(s) filtré(s)  ·  "
-                f"[SPC] dolphin (vue scindée)  ·  [t] arbres comparés côte à côte"
-            )
+            self._status(f"{n} doublon(s) filtré(s)")
         elif active == "tab-opencode":
             self.query_one("#sessions-table", DataTable).focus()
             if not self._sessions_loaded:
@@ -4045,6 +4574,22 @@ class AliasMenu(App):
             if not self._migration_loaded:
                 self._load_migration()
             self._migration_status()
+
+    def on_data_table_row_highlighted(self, _) -> None:
+        """Expose le chemin complet du projet courant en tooltip."""
+        if self._active_tab() != "tab-opencode":
+            return
+        table = self.query_one("#sessions-table", DataTable)
+        row = table.cursor_row
+        entry = (
+            self._session_rows[row]
+            if 0 <= row < len(self._session_rows) else None
+        )
+        if entry:
+            directory = (entry.get("location") or {}).get("directory")
+            table.tooltip = directory or None
+        else:
+            table.tooltip = None
 
     # ── loaders ─────────────────────────────────────────────────────────────
 
@@ -4228,19 +4773,114 @@ class AliasMenu(App):
         if self._active_tab() == "tab-opencode":
             self._session_status()
 
+    def _session_instance_cell(self, session_id: str) -> str:
+        agent_active = session_id in self._sessions_active
+        tui_open = session_id in self._sessions_tui
+        if agent_active and tui_open:
+            return "[bold green]⏺[/bold green][bold cyan]▣[/bold cyan]"
+        if agent_active:
+            return "[bold green]⏺[/bold green]"
+        if tui_open:
+            return "[bold cyan]▣[/bold cyan]"
+        return "[dim]—[/dim]"
+
+    def _session_section_row(self, title: str, ncols: int) -> tuple:
+        cells = [""] * ncols
+        cells[1] = f"[bold bright_cyan]  ◆  {title}[/bold bright_cyan]"
+        if ncols > 2:
+            cells[2] = "[dim cyan]" + "─" * 20 + "[/dim cyan]"
+        return tuple(cells)
+
+    def _session_row_cells(self, session: dict, git_cache: dict,
+                           include_project: bool,
+                           project_labels: dict[str, str]) -> list[str]:
+        directory = (session.get("location") or {}).get("directory") or "?"
+        session_id = session.get("id") or ""
+        title = escape(_truncate(session.get("title") or "(sans titre)", 64))
+        cells = [
+            "[bold green] [SPC] [/bold green]",
+            title,
+            self._session_instance_cell(session_id),
+            git_cell(git_cache.get(directory) or {}),
+        ]
+        if include_project:
+            project = project_labels.get(directory) or _short_path(directory) or directory
+            cells.append(f"[dim]{escape(_truncate_left(project, 34))}[/dim]")
+        cells.extend([
+            f"[dim]{escape(_session_model_label(session))}[/dim]",
+            f"[dim]{_humanize_since((session.get('time') or {}).get('updated'))}[/dim]",
+            f"[dim]{_fmt_cost(session.get('cost'))}[/dim]",
+        ])
+        return cells
+
+    def _build_session_tree(self, groups: dict[str, list[dict]]) -> dict:
+        def new_node(name: str) -> dict:
+            return {"name": name, "children": {}, "sessions": [], "latest": 0, "count": 0}
+
+        roots: dict[str, dict] = {}
+        home = Path.home()
+        for directory, group in groups.items():
+            latest = max(
+                ((s.get("time") or {}).get("updated") or 0) for s in group
+            )
+            path = Path(directory)
+            try:
+                relative = path.relative_to(home)
+                root_name = "~"
+                parts = relative.parts
+            except ValueError:
+                root_name = "/"
+                parts = path.parts[1:] if path.is_absolute() else path.parts
+
+            root = roots.setdefault(root_name, new_node(root_name))
+            root["latest"] = max(root["latest"], latest)
+            node = root
+            for part in parts:
+                child = node["children"].setdefault(part, new_node(part))
+                child["latest"] = max(child["latest"], latest)
+                node = child
+            node["sessions"].extend(group)
+            node["latest"] = max(node["latest"], latest)
+
+        def count(node: dict) -> int:
+            node["count"] = len(node["sessions"]) + sum(
+                count(child) for child in node["children"].values()
+            )
+            return node["count"]
+
+        for root in roots.values():
+            count(root)
+        return roots
+
     def _render_sessions_table(self) -> None:
         t = self.query_one("#sessions-table", DataTable)
+        tree_view = self._sessions_view == "tree"
         t.clear(columns=True)
-        t.add_columns("  ▶  ", "Titre", "Instance", "Agent · Modèle", "Modifié", "Coût")
+        if tree_view:
+            t.add_columns(
+                "  ▶  ", "Titre", "Instance", "Git", "Agent · Modèle",
+                "Modifié", "Coût",
+            )
+            ncols = 7
+        else:
+            t.add_columns(
+                "  ▶  ", "Titre", "Instance", "Git", "Projet",
+                "Agent · Modèle", "Modifié", "Coût",
+            )
+            ncols = 8
         self._session_rows = []
 
         if self._sessions_error:
-            t.add_row("", f"[dim]{escape(self._sessions_error)}[/dim]", "", "", "", "")
+            row = [""] * ncols
+            row[1] = f"[dim]{escape(self._sessions_error)}[/dim]"
+            t.add_row(*row)
             self._session_rows.append(None)
             return
 
         if not self.sessions_entries:
-            t.add_row("", "[dim]Aucune session opencode trouvée.[/dim]", "", "", "", "")
+            row = [""] * ncols
+            row[1] = "[dim]Aucune session opencode trouvée.[/dim]"
+            t.add_row(*row)
             self._session_rows.append(None)
             return
 
@@ -4249,51 +4889,105 @@ class AliasMenu(App):
             directory = (session.get("location") or {}).get("directory") or "?"
             groups.setdefault(directory, []).append(session)
 
-        def latest_activity(items: list[dict]) -> int | float:
-            return max(((s.get("time") or {}).get("updated") or 0) for s in items)
+        git_cache = {
+            directory: git_snapshot(Path(directory)) for directory in groups
+        }
+        project_labels = _compact_project_labels(list(groups))
 
-        for directory, group in sorted(
-            groups.items(), key=lambda item: latest_activity(item[1]), reverse=True
-        ):
-            group.sort(
-                key=lambda s: (s.get("time") or {}).get("updated") or 0, reverse=True
-            )
-            label = _short_path(directory) or directory
+        def add_row(session: dict, include_project: bool) -> None:
             t.add_row(
-                "",
-                f"[bold bright_cyan]  ◆  {escape(label)}[/bold bright_cyan]"
-                f"[dim]  ({len(group)} session(s))[/dim]",
-                "",
-                "[dim cyan]" + "─" * 20 + "[/dim cyan]",
-                "", "",
+                *self._session_row_cells(
+                    session, git_cache, include_project, project_labels
+                ),
+                key=f"s{len(self._session_rows)}",
+            )
+            self._session_rows.append(session)
+
+        def add_section(title: str) -> None:
+            t.add_row(
+                *self._session_section_row(title, ncols),
                 key=f"ssh{len(self._session_rows)}",
             )
             self._session_rows.append(None)
 
+        if tree_view:
+            roots = self._build_session_tree(groups)
+            for root in sorted(
+                roots.values(),
+                key=lambda node: (node["latest"], node["name"]),
+                reverse=True,
+            ):
+                self._render_tree_node(root, 0, True, add_section, add_row)
+            return
+
+        sessions = sorted(
+            self.sessions_entries,
+            key=lambda s: (s.get("time") or {}).get("updated") or 0,
+            reverse=True,
+        )
+        buckets: dict[str, list[dict]] = {}
+        order = ["Aujourd'hui", "Hier", "7 derniers jours", "30 derniers jours", "Plus ancien"]
+        for session in sessions:
+            updated = (session.get("time") or {}).get("updated") or 0
+            if updated:
+                try:
+                    days = (
+                        datetime.now().date()
+                        - datetime.fromtimestamp(updated / 1000).date()
+                    ).days
+                except (OSError, OverflowError, ValueError):
+                    days = 999
+            else:
+                days = 999
+            if days <= 0:
+                bucket = order[0]
+            elif days == 1:
+                bucket = order[1]
+            elif days <= 7:
+                bucket = order[2]
+            elif days <= 30:
+                bucket = order[3]
+            else:
+                bucket = order[4]
+            buckets.setdefault(bucket, []).append(session)
+        for bucket in order:
+            group = buckets.get(bucket)
+            if not group:
+                continue
+            add_section(escape(f"{bucket}  ({len(group)})"))
             for session in group:
-                session_id = session.get("id") or ""
-                agent_active = session_id in self._sessions_active
-                tui_open = session_id in self._sessions_tui
-                if agent_active and tui_open:
-                    instance_cell = "[bold green]⏺[/bold green][bold cyan]▣[/bold cyan]"
-                elif agent_active:
-                    instance_cell = "[bold green]⏺[/bold green]"
-                elif tui_open:
-                    instance_cell = "[bold cyan]▣[/bold cyan]"
-                else:
-                    instance_cell = "[dim]—[/dim]"
-                title = escape(_truncate(session.get("title") or "(sans titre)", 68))
-                updated = _humanize_since((session.get("time") or {}).get("updated"))
-                t.add_row(
-                    "[bold green] [SPC] [/bold green]",
-                    title,
-                    instance_cell,
-                    f"[dim]{escape(_session_model_label(session))}[/dim]",
-                    f"[dim]{updated}[/dim]",
-                    f"[dim]{_fmt_cost(session.get('cost'))}[/dim]",
-                    key=f"s{len(self._session_rows)}",
-                )
-                self._session_rows.append(session)
+                add_row(session, include_project=True)
+
+    def _render_tree_node(self, node: dict, depth: int, root: bool,
+                          add_section, add_row) -> None:
+        current = node
+        parts = [node["name"]]
+        while not current["sessions"] and len(current["children"]) == 1:
+            current = next(iter(current["children"].values()))
+            parts.append(current["name"])
+
+        if root:
+            if node["name"] == "~":
+                label = "~/" if len(parts) == 1 else "~/" + "/".join(parts[1:]) + "/"
+            else:
+                label = "/" if len(parts) == 1 else "/" + "/".join(parts[1:]) + "/"
+        else:
+            label = "/".join(parts) + "/"
+
+        title = "  " * depth + label + f"  ({current.get('count', 0)})"
+        add_section(escape(title))
+        for session in sorted(
+            current["sessions"],
+            key=lambda s: (s.get("time") or {}).get("updated") or 0,
+            reverse=True,
+        ):
+            add_row(session, include_project=False)
+        for child in sorted(
+            current["children"].values(),
+            key=lambda child: (child["latest"], child["name"]),
+            reverse=True,
+        ):
+            self._render_tree_node(child, depth + 1, False, add_section, add_row)
 
     def _session_status(self) -> None:
         if self._sessions_error:
@@ -4304,16 +4998,9 @@ class AliasMenu(App):
         n_active = sum(1 for s in sessions if s.get("id") in self._sessions_active)
         n_tui = sum(1 for s in sessions if s.get("id") in self._sessions_tui)
         n_unidentified = (self._local_instances or {}).get("unidentified", 0)
-        projects = {
-            (s.get("location") or {}).get("directory")
-            for s in sessions
-            if (s.get("location") or {}).get("directory")
-        }
         self._status(
-            f"{n} session(s) · {n_active} agent · {n_tui} TUI · "
-            f"{n_unidentified} non id. · {len(projects)} projet(s)  ·  "
-            f"[Espace] reprendre  ·  [o] instance  ·  [s] stats  ·  [d] docs  ·  "
-            f"[a] AGENTS.md  ·  [c] opencode.json  ·  [t] arbre  ·  [x] supprimer"
+            f"{n} sessions · {n_active} agent · {n_tui} TUI · "
+            f"{n_unidentified} non id. · vue {self._sessions_view}"
         )
 
     # ── migration / audit loader ─────────────────────────────────────────────
@@ -4473,16 +5160,71 @@ class AliasMenu(App):
             return
         total = len(self.migration_entries)
         todo = sum(1 for entry in self.migration_entries if entry["state"] == "à convertir")
-        self._status(
-            f"{total} portée(s) · {todo} à convertir  ·  "
-            f"[C] convertir Claude → OpenCode  ·  [A] audit bonnes pratiques  ·  "
-            f"[d] docs  ·  [t] arbre  ·  [r] rescan  ·  [s] dernier rapport"
-        )
+        self._status(f"{total} portée(s) · {todo} à convertir")
 
     # ── helpers ─────────────────────────────────────────────────────────────
 
     def _status(self, msg: str) -> None:
-        self.query_one("#status", Label).update(msg)
+        self._status_info = msg
+        self._refresh_status()
+
+    def _set_status_keys(self, keys: str) -> None:
+        self._status_keys = keys
+        self._refresh_status()
+
+    def _refresh_status(self) -> None:
+        info = self._status_info or ""
+        keys = self._status_keys or ""
+        first = second = ""
+        if keys:
+            first, sep, second = keys.partition("\n")
+            if not sep:
+                second = ""
+        info_line = f"{info}  ·  {first}" if info and first else (info or first)
+        self.query_one("#status-info", Static).update(info_line)
+        self.query_one("#status-keys", Static).update(second)
+
+    def _status_keys_for(self, active: str) -> str:
+        if active == "tab-alias":
+            return (
+                "[Espace] lancer  ·  [h] man/aide  ·  [a] AGENTS  ·  [c] config  ·  "
+                "[e] codium  ·  [i] git  ·  [r] recharger\n"
+                "[y] chemin  ·  [n] session  ·  [Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
+            )
+        if active == "tab-func":
+            return (
+                "[Espace] lancer  ·  [h] corps/aide  ·  [a] AGENTS  ·  [c] config  ·  "
+                "[e] codium  ·  [i] git  ·  [r] recharger\n"
+                "[y] chemin  ·  [n] session  ·  [Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
+            )
+        if active == "tab-tools":
+            return (
+                "[Espace] dossier  ·  [h] man/aide  ·  [t] arbre  ·  [s] colonnes  ·  "
+                "[d] README  ·  [m]/[M] modules  ·  [g]/[G] deps\n"
+                "[a] AGENTS  ·  [c] config  ·  [e] codium  ·  [i] git  ·  "
+                "[y] chemin  ·  [n] session  ·  [r] recharger  ·  [Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
+            )
+        if active == "tab-dups":
+            return (
+                "[Espace] dolphin  ·  [t] arbres comparés  ·  [a] AGENTS  ·  "
+                "[c] config  ·  [e] codium  ·  [i] git  ·  [r] recharger\n"
+                "[y] chemin  ·  [n] session  ·  [Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
+            )
+        if active == "tab-opencode":
+            return (
+                "[Espace] reprendre  ·  [o] instance  ·  [v] vue date/arbre  ·  "
+                "[e] codium  ·  [i] git  ·  [s] stats  ·  [d] docs\n"
+                "[a] AGENTS  ·  [c] config  ·  [t] arbre  ·  [x] supprimer  ·  "
+                "[h] aide  ·  [y] chemin  ·  [n] session  ·  [E] profils  ·  [r] recharger  ·  [Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
+            )
+        if active == "tab-migration":
+            return (
+                "[C] convertir Claude→OpenCode  ·  [A] audit  ·  [s] dernier rapport  ·  "
+                "[d] docs  ·  [t] arbre  ·  [e] codium  ·  [i] git  ·  [Espace]/[h] aide\n"
+                "[a] AGENTS  ·  [c] config  ·  [y] chemin  ·  [n] session  ·  [r] rescan  ·  "
+                "[Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
+            )
+        return "[Tab]/[Ctrl+←/→] onglets  ·  [q] quitter"
 
     def _current(self) -> dict | None:
         """Retourne l'entrée sous le curseur, ou None si c'est une section/en-tête."""
@@ -4671,6 +5413,161 @@ class AliasMenu(App):
                 return
         self._status(last_message or "Impossible d'ouvrir l'instance")
 
+    def action_toggle_sessions_view(self) -> None:
+        if self._active_tab() != "tab-opencode":
+            return
+        entry = self._current()
+        selected_id = entry.get("id") if entry else None
+        self._sessions_view = "tree" if self._sessions_view == "date" else "date"
+        self._render_sessions_table()
+        table = self.query_one("#sessions-table", DataTable)
+        if selected_id:
+            for index, row in enumerate(self._session_rows):
+                if row and row.get("id") == selected_id:
+                    table.move_cursor(row=index)
+                    break
+        self._session_status()
+
+    def action_git_info(self) -> None:
+        directory = self._docs_context_dir()
+        if directory is None:
+            self._status("Sélectionne une session ou un projet")
+            return
+        if not directory.is_dir():
+            self._status(f"Répertoire introuvable : {directory}")
+            return
+        snapshot = git_snapshot(directory, force=True)
+        title = escape(f"◆ Git — {_short_path(directory)}")
+        self.push_screen(
+            ReadmeOverlay(title, git_info_text(directory, snapshot),
+                          markup=False, hint="i")
+        )
+
+    def _spawn_editor(self, path: Path) -> tuple[bool, str]:
+        config = load_app_config()
+        try:
+            command = shlex.split(config.get("editor") or "codium")
+        except ValueError:
+            command = []
+        if not command:
+            return False, f"Éditeur invalide dans {_tilde(ALIASES_MENU_CONFIG)}"
+        if any("{path}" in part for part in command):
+            command = [part.replace("{path}", str(path)) for part in command]
+        else:
+            command.append(str(path))
+        try:
+            subprocess.Popen(
+                command,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except (FileNotFoundError, OSError) as exc:
+            return False, (
+                f"Éditeur introuvable ({command[0]}) — configure editor dans "
+                f"{_tilde(ALIASES_MENU_CONFIG)} ({exc})"
+            )
+        return True, f"Ouverture dans {Path(command[0]).name} : {_tilde(path)}"
+
+    def action_open_editor(self) -> None:
+        directory = self._docs_context_dir()
+        if directory is None:
+            self._status("Sélectionne une session ou un projet")
+            return
+        if not directory.is_dir():
+            self._status(f"Répertoire introuvable : {directory}")
+            return
+        ok, message = self._spawn_editor(directory)
+        self._status(message)
+
+    def action_edit_contexts(self) -> None:
+        if not CONTEXTS_CONFIG.is_file():
+            self._status(f"Fichier absent : {_tilde(CONTEXTS_CONFIG)}")
+            return
+        ok, message = self._spawn_editor(CONTEXTS_CONFIG)
+        self._status(message)
+
+    def action_new_session(self) -> None:
+        base = self._docs_context_dir() or Path.cwd()
+        if not base.is_dir():
+            self._status(f"Répertoire introuvable : {base}")
+            return
+        profiles, errors = load_context_profiles()
+        self.push_screen(
+            NewSessionOverlay(base, profiles, errors),
+            self._create_session_from_overlay,
+        )
+
+    def _create_session_from_overlay(self, result) -> None:
+        if not result:
+            return
+        directory, profile, title = result
+        created = _opencode_api(
+            "POST", "/api/session",
+            data={"title": title, "location": {"directory": str(directory)}},
+        )
+        if created is None:
+            self._status("Échec de création de la session OpenCode")
+            return
+        session = created.get("data") or {}
+        session_id = session.get("id")
+        if not session_id:
+            self._status("Session créée mais identifiant absent de la réponse")
+            return
+
+        attach_error = ""
+        if profile:
+            attached = _opencode_api(
+                "PUT",
+                f"/api/experimental/session/{session_id}/instructions/entries/"
+                "aliases-menu-profile",
+                data={"value": compose_profile(profile)},
+            )
+            if attached is None:
+                attach_error = "profil non attaché (API instructions indisponible)"
+
+        self._sessions_loaded = False
+        self._load_sessions()
+        table = self.query_one("#sessions-table", DataTable)
+        for index, row in enumerate(self._session_rows):
+            if row and row.get("id") == session_id:
+                table.move_cursor(row=index)
+                break
+
+        konsole = shutil.which("konsole")
+        launch = ""
+        if konsole:
+            try:
+                subprocess.Popen(
+                    [
+                        konsole, "--new-tab", "--workdir", str(directory),
+                        "-e", OPENCODE_BIN, "--session", session_id,
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                launch = "ouverte dans un nouvel onglet Konsole"
+            except OSError as exc:
+                launch = f"créée (échec ouverture Konsole : {exc})"
+        else:
+            launch = f"créée — lance `opencode --session {session_id}`"
+
+        message = f"Session {launch} : {title}"
+        if attach_error:
+            message += f"  ·  {attach_error}"
+        self._status(message)
+
+    def action_copy_path(self) -> None:
+        directory = self._docs_context_dir()
+        if directory is None:
+            self._status("Sélectionne une session ou un projet")
+            return
+        if _copy_to_clipboard(str(directory)):
+            self._status(f"Chemin copié : {_tilde(directory)}")
+        else:
+            self._status(f"Impossible de copier le chemin : {_tilde(directory)}")
+
     def _resume_session(self, session: dict) -> None:
         session_id = session.get("id")
         directory = (session.get("location") or {}).get("directory")
@@ -4700,13 +5597,17 @@ class AliasMenu(App):
         """Dossier de référence pour AGENTS/CLAUDE/config : sélection courante ou cwd."""
         active = self._active_tab()
         entry = self._current()
-        if active == "tab-opencode" and entry:
+        if active == "tab-opencode":
+            if not entry:
+                return None
             directory = (entry.get("location") or {}).get("directory")
             return Path(directory) if directory else None
-        if active == "tab-migration" and entry:
+        if active == "tab-migration":
+            if not entry:
+                return None
             return Path(entry["directory"])
-        if active in ("tab-tools", "tab-dups") and entry:
-            return Path(entry["tool_dir"])
+        if active in ("tab-tools", "tab-dups"):
+            return Path(entry["tool_dir"]) if entry else None
         return Path.cwd()
 
     def action_show_agents(self) -> None:
@@ -5092,6 +5993,7 @@ class AliasMenu(App):
 
     def action_reload(self) -> None:
         if self._active_tab() == "tab-opencode":
+            _GIT_CACHE.clear()
             self._load_sessions()
             return
         if self._active_tab() == "tab-migration":
@@ -5103,6 +6005,7 @@ class AliasMenu(App):
         if self._tools_loaded:
             self._load_tools()
         if self._sessions_loaded:
+            _GIT_CACHE.clear()
             self._load_sessions()
         if self._migration_loaded:
             self._migration_loaded = False
